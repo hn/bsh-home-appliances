@@ -22,3 +22,5 @@ The following is recommended:
   and in particular whether it can be simplified (see [Patterns to avoid](../ESPHOME.md#patterns-to-avoid)).
 
 - Create a [pull request](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/proposing-changes-to-your-work-with-pull-requests/creating-a-pull-request) and submit the file.
+  This directory holds YAML config files only. Everything else, such as photos, logs or notes,
+  is very welcome in your discussion post, where others can more easily ask questions and discuss it.
