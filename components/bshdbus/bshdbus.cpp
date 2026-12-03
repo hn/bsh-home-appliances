@@ -41,12 +41,6 @@ namespace esphome::bshdbus {
 
 ESPHOME_LOG_TAG(TAG, "bshdbus");
 
-/* There seems to be no official min/max frame length; especially the max
-   appears device-specific and covers the largest frame of all components.
-   We assume the largest possible value for safety. */
-static constexpr size_t BSHDBUS_MIN_CMDFRAME_LENGTH = 6;
-static constexpr size_t BSHDBUS_MAX_CMDFRAME_LENGTH = 255;
-
 /* The manufacturer's firmware discards a frame after a gap of about 19 bit times (~2 ms at 9600 baud)
    between two bytes. Reading in loop(), we only see when loop() ran, not when a byte arrived, so the gap has to cover
    a loop() cycle. A UART task or event with byte timestamps could use the real value. */
@@ -86,7 +80,6 @@ static constexpr uint32_t BSHDBUS_TX_QUIET_RANDOM_BYTES = 4;
 #endif
 
 void BSHDBus::setup() {
-  this->rx_buffer_.reserve(BSHDBUS_MAX_CMDFRAME_LENGTH);
   this->frame_.reserve(BSHDBUS_MAX_CMDFRAME_LENGTH);
   this->message_.reserve(BSHDBUS_MAX_CMDFRAME_LENGTH);
 #ifdef USE_BSHDBUS_SEND
@@ -135,10 +128,11 @@ void BSHDBus::loop() {
     timed_out = false;
 
   if (timed_out) {
-    if (!this->rx_buffer_.empty()) {
+    if (this->rx_len_ > 0) {
       /* The rest of a frame that has begun will not arrive any more. It may have begun at a wrong byte,
          so the bytes are searched for frames once more before they are dropped. */
-      ESP_LOGV(TAG, "Bus quiet for %" PRIu32 " ms with %zu unparsed bytes", delta_rx, this->rx_buffer_.size());
+      ESP_LOGV(TAG, "Bus quiet for %" PRIu32 " ms with %zu unparsed bytes", delta_rx,
+               static_cast<size_t>(this->rx_len_));
       this->parse_rx_(true);
     }
     /* The manufacturer's firmware acknowledges within about 8.5 bit times after the CRC, and senders give up
@@ -160,8 +154,9 @@ void BSHDBus::loop() {
     /* The buffer never holds more than one frame of maximum length. A full buffer always starts with a
        complete candidate, so parsing frees at least one byte. */
     while (to_read > 0) {
-      const size_t copy_bytes = std::min(BSHDBUS_MAX_CMDFRAME_LENGTH - this->rx_buffer_.size(), to_read);
-      this->rx_buffer_.insert(this->rx_buffer_.end(), buf, buf + copy_bytes);
+      const size_t copy_bytes = std::min(this->rx_buffer_.size() - this->rx_len_, to_read);
+      memcpy(this->rx_buffer_.data() + this->rx_len_, buf, copy_bytes);
+      this->rx_len_ += copy_bytes;
       buf += copy_bytes;
       to_read -= copy_bytes;
       this->parse_rx_(false);
@@ -185,7 +180,7 @@ void BSHDBus::loop() {
 void BSHDBus::parse_rx_(bool flush) {
   char hex_buf[format_hex_size(BSHDBUS_MAX_LOG_BYTES)];
   const uint8_t *data = this->rx_buffer_.data();
-  const size_t size = this->rx_buffer_.size();
+  const size_t size = this->rx_len_;
   size_t pos = 0;
   size_t skip_start = 0;
   const LogString *skip_reason = nullptr;
@@ -317,8 +312,9 @@ void BSHDBus::parse_rx_(bool flush) {
   }
 
   log_skipped();
-  this->rx_buffer_.erase(this->rx_buffer_.begin(), this->rx_buffer_.begin() + pos);
-  if (this->rx_buffer_.empty()) {
+  this->rx_len_ = size - pos;
+  memmove(this->rx_buffer_.data(), data + pos, this->rx_len_);
+  if (this->rx_len_ == 0) {
     /* Nothing pending: a frame that starts now is in sync again, be it after a frame or after a pause */
     this->rx_searching_ = false;
   } else {
@@ -428,7 +424,7 @@ void BSHDBus::process_tx_(uint32_t now, bool received) {
   if (this->tx_state_ == TxState::TX_STATE_WAIT_ECHO) {
     if (now - this->tx_sent_at_ > this->tx_echo_timeout_) {
       /* Only a missing echo hints at the TX wiring, not one that stopped halfway */
-      this->on_tx_collision_(LOG_STR("no echo"), this->rx_buffer_.empty());
+      this->on_tx_collision_(LOG_STR("no echo"), this->rx_len_ == 0);
     }
     return;
   }
@@ -443,7 +439,7 @@ void BSHDBus::process_tx_(uint32_t now, bool received) {
     return;
   }
 
-  if (received || !this->rx_buffer_.empty() || this->expect_ack_ || (now - this->last_rx_ < this->tx_quiet_ms_))
+  if (received || (this->rx_len_ > 0) || this->expect_ack_ || (now - this->last_rx_ < this->tx_quiet_ms_))
     return;
   this->start_attempt_(now);
 }

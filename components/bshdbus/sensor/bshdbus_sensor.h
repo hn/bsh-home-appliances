@@ -23,11 +23,11 @@ class BSHDBusSensor final : public BSHDBusListener, public Component {
 
 class BSHDBusSubSensor final : public sensor::Sensor {
  public:
-  void set_message_parser(message_parser_t parser) { this->message_parser_ = std::move(parser); };
+  void set_message_parser(message_parser_t parser) { this->message_parser_ = parser; };
   void parse_message(const std::vector<uint8_t> &message);
 
  protected:
-  message_parser_t message_parser_;
+  message_parser_t message_parser_{nullptr};
 };
 
 }  // namespace esphome::bshdbus

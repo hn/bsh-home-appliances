@@ -7,9 +7,9 @@
 #include "esphome/components/uart/uart.h"
 #include "esphome/core/version.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <initializer_list>
 #include <memory>
 #include <string>
@@ -22,9 +22,15 @@
 
 namespace esphome::bshdbus {
 
-using message_parser_t = std::function<float(const std::vector<uint8_t> &)>;
-using binary_message_parser_t = std::function<bool(const std::vector<uint8_t> &)>;
-using textmessage_parser_t = std::function<std::string(const std::vector<uint8_t> &)>;
+/* There seems to be no official min/max frame length; especially the max
+   appears device-specific and covers the largest frame of all components.
+   We assume the largest possible value for safety. */
+static constexpr size_t BSHDBUS_MIN_CMDFRAME_LENGTH = 6;
+static constexpr size_t BSHDBUS_MAX_CMDFRAME_LENGTH = 255;
+
+using message_parser_t = float (*)(const std::vector<uint8_t> &);
+using binary_message_parser_t = bool (*)(const std::vector<uint8_t> &);
+using textmessage_parser_t = std::string (*)(const std::vector<uint8_t> &);
 
 /// Result of sending a frame: returned by send() when queueing, passed to the callback when done.
 enum class SendResult : uint8_t {
@@ -91,11 +97,12 @@ class BSHDBus final : public uart::UARTDevice, public Component {
 #endif
 
  protected:
-  std::vector<uint8_t> rx_buffer_;  // received bytes not parsed yet
-  std::vector<uint8_t> frame_;      // the frame being delivered
+  std::array<uint8_t, BSHDBUS_MAX_CMDFRAME_LENGTH> rx_buffer_;  // received bytes not parsed yet
+  std::vector<uint8_t> frame_;                                  // the frame being delivered
   std::vector<uint8_t> message_;
   uint32_t last_rx_{0};
   uint8_t last_dest_{0};
+  uint8_t rx_len_{0};       // number of bytes in rx_buffer_
   uint8_t rx_searched_{0};  // while searching: length of rx_buffer_ already checked for frames
   bool expect_ack_{false};
   bool rx_searching_{false};  // a byte was skipped, the start of the next frame is unknown
