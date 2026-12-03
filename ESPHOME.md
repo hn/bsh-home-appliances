@@ -643,25 +643,27 @@ button:
 - **continue_on_error** (*Optional*, boolean): Continue with the next action if sending fails.
   Defaults to `true`.
 - **on_sent** (*Optional*, [Action](https://esphome.io/automations/actions)): Actions to run when
-  the frame was sent.
+  the frame was sent. Needs `wait_for_sent: true`.
 - **on_error** (*Optional*, [Action](https://esphome.io/automations/actions)): Actions to run when
-  sending failed. The variable `error` (`bshdbus::SendResult`) holds the reason.
+  sending failed. The variable `error` (`bshdbus::SendResult`) holds the reason. Needs
+  `wait_for_sent: true`.
 
 | `wait_for_sent` | `continue_on_error` | Behavior |
 |---|---|---|
 | `true` | `true` | Wait for the result, then continue in any case (default). |
 | `true` | `false` | Wait for the result; on failure, stop the automation here. |
-| `false` | `true` | Continue at once; `on_sent`/`on_error` run later. |
+| `false` | `true` | Continue at once, without the result. `on_sent`/`on_error` are not allowed. |
 | `false` | `false` | Not allowed (validation error). |
 
 > [!NOTE]
-> Put an action with `continue_on_error: false` directly into the list of actions of a script or
-> automation, not inside `if`, `while` or `repeat`. There, a failure leaves the script marked as
-> running, so a script with `mode: single` cannot be started again.
+> `continue_on_error: false` only works for an action directly in the list of actions of a script
+> or automation. Inside `if`, `while`, `repeat` or the handlers of another action, it is a
+> validation error, because a failure there would leave the script marked as running. Put the
+> actions that need the frame to be sent into `on_sent` instead.
 
 In `on_sent` and `on_error`, the variables of the surrounding automation are available (e.g. `x`
-in a `select`), in `on_error` also `error`. `delay` and `wait_until` work there too; with
-`wait_for_sent: true`, the automation continues once these handlers have finished.
+in a `select`), in `on_error` also `error`. `delay` and `wait_until` work there too; the
+automation continues once these handlers have finished.
 
 ### Stopping a script
 
