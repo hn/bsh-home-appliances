@@ -344,6 +344,10 @@ SendResult BSHDBus::send_from_action(uint8_t dest, uint16_t command, const uint8
 #endif
 }
 
+void BSHDBus::log_queue_full(uint8_t dest, uint16_t command) const {
+  ESP_LOGW(TAG, "Rejected frame dest 0x%02x cmd 0x%04x: queue full", dest, command);
+}
+
 #ifdef USE_BSHDBUS_SEND
 SendResult BSHDBus::enqueue_(uint8_t dest, uint16_t command, const uint8_t *data, size_t len, bool progmem,
                              TxEntry entry) {
@@ -360,7 +364,7 @@ SendResult BSHDBus::enqueue_(uint8_t dest, uint16_t command, const uint8_t *data
   }
   const size_t frame_len = len + BSHDBUS_FRAME_OVERHEAD;
   if ((this->tx_count_ >= this->max_queue_length_) || (this->tx_buf_used_ + frame_len > BSHDBUS_TX_BUFFER_SIZE)) {
-    ESP_LOGW(TAG, "Rejected frame dest 0x%02x cmd 0x%04x: queue full", dest, command);
+    this->log_queue_full(dest, command);
     return SendResult::SEND_RESULT_QUEUE_FULL;
   }
 

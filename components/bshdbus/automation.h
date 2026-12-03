@@ -32,29 +32,30 @@ template<typename... Ts> class SendAction final : public Action<Ts...>, public P
       this->pending_.emplace_back();
   }
 
-  /// Call after set_wait_for_sent(): only a waiting run needs to continue after the handlers.
+  /// Handlers need wait_for_sent (the validation ensures this): the run continues after them.
   void add_on_sent(const std::initializer_list<Action<Ts...> *> &actions) {
     this->sent_.add_actions(actions);
-    if (this->flags_.wait_for_sent)
-      this->sent_.add_action(new LambdaAction<Ts...>([this](Ts... x) { this->after_handlers_(true, x...); }));
+    this->sent_.add_action(new LambdaAction<Ts...>([this](Ts... x) { this->after_handlers_(true, x...); }));
   }
   void add_on_error(const std::initializer_list<Action<Ts..., SendResult> *> &actions) {
     this->error_.add_actions(actions);
-    if (this->flags_.wait_for_sent)
-      this->error_.add_action(new LambdaAction<Ts..., SendResult>(
-          [this](Ts... x, SendResult /*error*/) { this->after_handlers_(false, x...); }));
+    this->error_.add_action(new LambdaAction<Ts..., SendResult>(
+        [this](Ts... x, SendResult /*error*/) { this->after_handlers_(false, x...); }));
   }
 
   void play_complex(const Ts &...x) override {
     this->num_running_++;
     SendResult result = SendResult::SEND_RESULT_QUEUE_FULL;
-    if (!this->wants_result_()) {
+    if (!this->flags_.wait_for_sent) {
       result = this->enqueue_(nullptr, 0, x...);
     } else if (const uint8_t slot = this->free_slot_(); slot < this->pending_.size()) {
       this->pending_[slot].emplace(x...);
       result = this->enqueue_(&SendAction::notify_, slot, x...);
       if (result != SendResult::SEND_RESULT_OK)
         this->pending_[slot].reset();
+    } else {
+      // There is one slot per queue entry, so all slots in use means the queue is full of frames of this action
+      this->parent_->log_queue_full(this->dest_.value(x...), this->command_.value(x...));
     }
     // Errors at queueing (queue full, rejected, not enabled) are reported right away
     if (result != SendResult::SEND_RESULT_OK)
@@ -76,8 +77,6 @@ template<typename... Ts> class SendAction final : public Action<Ts...>, public P
     this->sent_.stop();
     this->error_.stop();
   }
-
-  bool wants_result_() const { return this->flags_.wait_for_sent || !this->sent_.empty() || !this->error_.empty(); }
 
   uint8_t free_slot_() const {
     uint8_t slot = 0;

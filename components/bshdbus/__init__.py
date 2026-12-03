@@ -77,8 +77,8 @@ CONFIG_SCHEMA = cv.All(
 )
 
 
-def _send_actions(hub_id: ID) -> Iterator[tuple[ConfigType, str]]:
-    """Yield each bshdbus.send action that sends via hub_id, with its location."""
+def _send_actions(hub_id: ID) -> Iterator[tuple[ConfigType, str, list]]:
+    """Yield each bshdbus.send action that sends via hub_id, with its location and path."""
     full_config = fv.full_config.get()
     for id_, path in iter_ids(full_config):
         # Only the id of the action itself; ids used in its lambdas or handlers
@@ -89,7 +89,16 @@ def _send_actions(hub_id: ID) -> Iterator[tuple[ConfigType, str]]:
         yield (
             full_config.get_config_for_path(action_path),
             "->".join(map(str, action_path)),
+            action_path,
         )
+
+
+def _enclosing_action(action_path: list) -> str | None:
+    """The action (e.g. if, while, repeat) whose actions contain this one, None at the top of an automation."""
+    for key in reversed(action_path[:-1]):
+        if isinstance(key, str) and key in automation.ACTION_REGISTRY:
+            return key
+    return None
 
 
 def _final_validate(config: ConfigType) -> ConfigType:
@@ -97,7 +106,7 @@ def _final_validate(config: ConfigType) -> ConfigType:
     uart_config = fv.get_declaring_config(config[CONF_UART_ID])
     actions = list(_send_actions(hub_id))
     if actions:
-        _, location = actions[0]
+        _, location, _ = actions[0]
         if CONF_TX_PIN not in uart_config:
             raise cv.Invalid(
                 f"{SEND_ACTION} needs a tx_pin on uart '{config[CONF_UART_ID]}' "
@@ -109,8 +118,16 @@ def _final_validate(config: ConfigType) -> ConfigType:
                 f"'{config[CONF_UART_ID]}', otherwise received bytes arrive too late "
                 f"to see that the bus is busy (used at {location})"
             )
+    for action, location, path in actions:
+        # Ending a run inside a branch never reaches the owner of the branch, the automation would stay running
+        if not action[CONF_CONTINUE_ON_ERROR] and (owner := _enclosing_action(path)):
+            raise cv.Invalid(
+                f"'{CONF_CONTINUE_ON_ERROR}: false' only works for a {SEND_ACTION} directly in the "
+                f"actions of a script or automation, not inside '{owner}' (used at {location}). "
+                f"Put the actions that need the frame to be sent into '{CONF_ON_SENT}' instead."
+            )
     if CONF_NODE_ID not in config:
-        for action, location in actions:
+        for action, location, _ in actions:
             if isinstance(dest := action[CONF_DEST], int) and dest <= 0x0F:
                 raise cv.Invalid(
                     f"Sending a broadcast to dest 0x{dest:02X} needs '{CONF_NODE_ID}' "
@@ -162,6 +179,16 @@ def _validate_send_action(config: ConfigType) -> ConfigType:
             "is false, because the automation does not wait for the result",
             path=[CONF_CONTINUE_ON_ERROR],
         )
+    # A run that does not wait has already moved on: stopping the automation could not
+    # reach its handlers any more
+    if not config[CONF_WAIT_FOR_SENT]:
+        for key in (CONF_ON_SENT, CONF_ON_ERROR):
+            if key in config:
+                raise cv.Invalid(
+                    f"'{key}' needs '{CONF_WAIT_FOR_SENT}: true'. To get the result "
+                    "without waiting, call send() with a callback in a lambda",
+                    path=[key],
+                )
     return config
 
 
@@ -221,7 +248,9 @@ async def send_action_to_code(
         cg.add(var.set_wait_for_sent(False))
     if not config[CONF_CONTINUE_ON_ERROR]:
         cg.add(var.set_continue_on_error(False))
-    cg.add(var.init_pending(_get_data().queue_lengths[str(config[CONF_ID])]))
+    # Only a run that waits for its result needs a slot to wait in
+    if config[CONF_WAIT_FOR_SENT]:
+        cg.add(var.init_pending(_get_data().queue_lengths[str(config[CONF_ID])]))
     if on_sent := config.get(CONF_ON_SENT):
         actions = await automation.build_action_list(on_sent, template_arg, args)
         cg.add(var.add_on_sent(actions))

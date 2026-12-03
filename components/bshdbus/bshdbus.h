@@ -89,6 +89,8 @@ class BSHDBus final : public uart::UARTDevice, public Component {
   /// Internal, for SendAction: like send(), but data may be in flash (PROGMEM) and the result goes to notify.
   SendResult send_from_action(uint8_t dest, uint16_t command, const uint8_t *data, size_t len, uint8_t max_retries,
                               send_notify_t notify, void *context, uint8_t slot, uint8_t generation);
+  /// Internal, for SendAction: logs a frame that is not queued because the queue is full.
+  void log_queue_full(uint8_t dest, uint16_t command) const;
 
 #ifdef USE_BSHDBUS_SEND
   void set_tx_enabled(bool tx_enabled) { this->tx_enabled_ = tx_enabled; }
