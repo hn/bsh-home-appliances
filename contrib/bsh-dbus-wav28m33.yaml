@@ -21,13 +21,24 @@
 #     Intensiv Plus, SpeedPerfect, stain levels 1..4
 #   - "Fertig in" (delayed end) sends no frame while it is being set
 #
-# Seen during a full wash (Schnell/Mix, 40 °C):
-#   - remaining time (21.1002) only changes at phase changes: 60 -> 47 -> 24 -> 21 -> 14 -> 8 -> 4 -> 0 min
-#   - phases (21.1003): 03 filling, 04 load detection, 05/06 washing, 09/14 rinse spin, 0b rinse,
-#     31 softener, 1a final spin
+# Seen during full washes (Schnell/Mix 40 °C, Pflegeleicht 40 °C, Baumwolle 40 °C, Eco 40-60 with "Fertig in"):
+#   - remaining time (21.1002, seconds) is only sent at phase changes (once 108 min without a frame), but between
+#     two frames it falls exactly with the clock. So the board counts down itself (see on_frame) and the Restzeit
+#     sensor publishes every minute, also right after a Home Assistant restart or a Wi-Fi drop.
+#     The machine corrects its estimate a few times, mostly upwards (load detection, unbalance in the final spin).
+#   - phases (21.1003): 03 filling, 04/35 load detection, 05/06 washing, 09/14 rinse spin, 0b rinse,
+#     31 softener, 18 transition (about 1 s), 1a final spin
+#       Pflegeleicht 40: 35 -> 03 -> 05 -> 06 -> 09 -> 0b -> 14 -> 31 -> 18 -> 1a
+#       Baumwolle 40:    35 -> 03 -> 04 -> 05 -> 06 -> (09/14 rinse spin, 0b rinse) x3 -> 31 -> 18 -> 1a
+#       Hemden/Blusen 40: 35 -> 03 -> 05 -> 06 -> 09 -> 0b -> 14 -> 31 -> 18 -> 1a -> 1c (Auflockern, after the spin)
 #   - status (21.1000 xx 00): 0x22 running, 0x24/0x26 alternating every few seconds = drum stands/turns,
-#     0x0c short pause between phases, at the end 0x17 -> 0x0a -> 0x02
+#     0x0c now and then in the middle of a phase too (not a real pause), 0x17 also mid-wash (not an end marker),
+#     at the end 0x17 -> 0x0a -> 0x02
 #   - end of program: 11.1001 05 ("Beendet"), remaining time 0, door 21.1000 29 05 -> 29 06 (unlocked)
+#   - 11.1005 0e 07 21 exactly 5 min after "Beendet" = panel display goes dark
+#   - after a delayed start ("Fertig in") there is NO 11.1001 01 ("In Betrieb") when the program really starts:
+#     the first program phase (21.1003) is the start. Door is locked during the whole delay, readiness (11.1001)
+#     stays 06 ("Initialisiere"), and the delay itself is never sent (neither when set nor while waiting).
 #   - heating is not visible on this header (only at the mains plug: ~1.95 kW)
 #
 # (C) 2024-2025 Hajo Noerenberg
@@ -90,9 +101,35 @@ uart:
   rx_pin: GPIO4
   baud_rate: 9600
 
+globals:
+  - id: remain_s          # last remaining time from the machine, seconds (-1 = none yet)
+    type: int32_t
+    initial_value: "-1"
+  - id: remain_at         # millis() when it came
+    type: uint32_t
+    initial_value: "0"
+  - id: remain_counting   # a program phase runs: count down
+    type: bool
+    initial_value: "false"
+
 bshdbus:
   uart_id: dbus_uart
   on_frame:
+    - lambda: |-
+        // Restzeit: the machine sends it (21.1002, seconds) only at phase changes. Count down on the board.
+        if (dest == 0x21 && command == 0x1002 && message.size() >= 2) {
+          id(remain_s) = message[0] << 8 | message[1];
+          id(remain_at) = millis();
+          id(bsh_wm_remain).update();
+        } else if (dest == 0x21 && command == 0x1003 && !id(remain_counting)) {
+          // first phase = the program really runs (after "Fertig in" the delay can be hours: the value sent at
+          // selection is the program length, it starts to count only now)
+          id(remain_counting) = true;
+          if (millis() - id(remain_at) > 300000) id(remain_at) = millis();
+          id(bsh_wm_remain).update();
+        } else if (dest == 0x11 && command == 0x1006) {
+          id(remain_counting) = false;  // program being selected: stands still until it runs
+        }
     - output.turn_on: activity_led
     - delay: 20ms
     - output.turn_off: activity_led
@@ -164,17 +201,21 @@ sensor:
         # x[4] bit0 = spin off ('Schleudern aus'); x[1] keeps the last rpm then
         lambda: "return (x[4] & 0x01) ? 0 : x[1] * 10;"
 
-  - platform: bshdbus
-    dest: 0x21
-    command: 0x1002
-    sensors:
-      - id: bsh_wm_remain
-        name: Restzeit
-        device_class: duration
-        state_class: measurement
-        unit_of_measurement: min
-        accuracy_decimals: 0
-        lambda: return (x[0] << 8 | x[1]) / 60;
+  # from 21.1002 (seconds), counted down on the board while a program runs (see on_frame); rounded up like a display
+  - platform: template
+    id: bsh_wm_remain
+    name: Restzeit
+    device_class: duration
+    state_class: measurement
+    unit_of_measurement: min
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: |-
+      if (id(remain_s) < 0) return {};
+      int32_t left = id(remain_s);
+      if (id(remain_counting)) left -= (int32_t) ((millis() - id(remain_at)) / 1000);
+      if (left < 0) left = 0;
+      return (float) ((left + 59) / 60);
 
   # No "current rpm" sensor (a0.1811): the motor's frames do not reach the front panel header on this machine
   # (whole wash incl. final spin captured, no a0 frames). No actual water temperature frames either.
@@ -188,10 +229,12 @@ text_sensor:
         name: Bereitschaft
         icon: mdi:tumble-dryer
         lambda: |-
-          if (x[0] == 5 || x[0] == 46) {
-            id(bsh_wm_remain).publish_state(0);
-            id(bsh_wm_program_phase).publish_state("");
+          if (x[0] == 5 || x[0] == 46 || x[0] == 37) {
+            id(remain_s) = 0;
+            id(remain_counting) = false;
+            id(bsh_wm_remain).update();
           }
+          if (x[0] == 5 || x[0] == 46) id(bsh_wm_program_phase).publish_state("");
           return std::to_string(x[0]);
         # Some values unclear
         filters:
@@ -343,7 +386,7 @@ text_sensor:
         filters:
           - map:
             - 3 -> Befüllen mit Waschmittel
-            - 4 -> Beladungserkenung # übernommen von https://github.com/hn/bsh-home-appliances/discussions/88, kommt bei mir aber so nicht (stattdessen 53)
+            - 4 -> Beladungserkennung # übernommen von https://github.com/hn/bsh-home-appliances/discussions/88, kommt bei mir aber so nicht (stattdessen 53)
             - 5 -> Waschen
             - 6 -> Waschen
             - 7 -> Laugenabkühlung
@@ -356,5 +399,5 @@ text_sensor:
             - 26 -> Endschleudern
             - 28 -> Auflockern
             - 49 -> Weichspülen
-            - 53 -> Beladungserkenung
+            - 53 -> Beladungserkennung
 
