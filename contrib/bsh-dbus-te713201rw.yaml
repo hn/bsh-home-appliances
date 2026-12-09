@@ -1,0 +1,1293 @@
+#
+# bsh-dbus-te713201rw.yaml -- Interface B/S/H/ coffee machine Siemens EQ.7 Plus TE713201RW/24
+#
+# This file has been contributed by
+# (C) 2026 seime
+# https://github.com/seime
+#
+# Hardware: Bouni BSH-Board v1.1 (ESP32-C6), https://github.com/Bouni/BSH-Board
+#
+# More info:
+# https://github.com/bruestel/bsh-dbus-adapter/blob/main/profiles/te713201rw-24.json
+#
+# (C) 2024-2026 Hajo Noerenberg
+# https://www.noerenberg.de/
+# https://github.com/hn/bsh-home-appliances
+#
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License version 3.0 as
+# published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License along
+# with this program. If not, see <http://www.gnu.org/licenses/gpl-3.0.txt>.
+#
+
+# !! Specifics for TE713201RW (EQ.7 Plus) !!
+#
+# Frames:
+#  0x21.2000  display, every 61 ms: byte 0 state, 1 menu item (or brew progress), 2 drink,
+#             3 bean amount, 4 cup size, 5 additional water, 6 LEDs and standby, 7 service message.
+#             State 10 (Info) carries one record per Info line: byte 1 the line, bytes 2-5 the value.
+#  0x11.1000  control panel input, every 61 ms: byte 0 buttons (Start 0x01, Profile 0x02, Up 0x04,
+#             Cleaning 0x08, Down 0x10, Info 0x20, Steam 0x40), byte 1 knob counter, byte 2 flow meter.
+#
+# Control (needs sending, experimental, esphome-dev branch; read the warning in ESPHOME.md):
+#  The buttons are sent as a copy of the latest panel frame with one button bit set; the panel's
+#  next frame (no button) is the release.
+#  The knob is harder, because the panel keeps sending its own counter: the mainboard moves one
+#  item for every change of byte 1, towards where the new value lies as a signed byte, and it
+#  ignores a change of exactly 2 across 255/0. One step is therefore sent as counter+1, then
+#  counter-3 (a step back), and the panel's own counter, when it sends again, is the step out.
+#  Each step is checked on the display and repeated if missed. This makes the display flicker
+#  for about a second per step.
+#  All commands (buttons, knob, the drink / bean amount / cup size selects, and reading both Info
+#  screens once after start-up) go through one queue, so they never overlap.
+#
+
+esphome:
+  name: bsh-dbus-te713201rw
+  friendly_name: BSH coffee machine TE713201RW
+
+external_components:
+  - source: github://hn/bsh-home-appliances@esphome-dev
+    components: [bshdbus]
+
+esp32:
+  board: esp32-c6-devkitc-1
+  variant: esp32c6
+  framework:
+    type: esp-idf
+
+logger:
+
+api:
+  encryption:
+    key: !secret api_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+status_led:
+  pin:
+    number: GPIO6
+    inverted: true
+
+# Bouni BSH-Board: D-Bus transceiver on GPIO4 (RX) / GPIO5 (TX)
+uart:
+  - id: dbus_uart
+    rx_pin: GPIO4
+    tx_pin: GPIO5
+    baud_rate: 9600
+    rx_full_threshold: 1  # ESP32: required for sending
+
+output:
+  - platform: gpio
+    pin:
+      number: GPIO7
+      inverted: true
+    id: activity_led
+
+globals:
+  # The latest input frame 0x11.1000 (buttons, knob, flow meter, pump, analog value).
+  # An injected button press is a copy of it with one button bit set.
+  - id: coffee_last_inputs
+    type: std::vector<uint8_t>
+  - id: coffee_last_inputs_ms
+    type: uint32_t
+    initial_value: '0'
+  # The counts of the injected knob frames not seen on the bus yet: input frames with them are
+  # ours, not the machine's, and are not copied.
+  - id: coffee_own_counts
+    type: std::vector<uint8_t>
+  # Drink control: the drink code shown (0x21.2000 byte 2 on drink selection), the target,
+  # and the progress of the current attempt.
+  - id: coffee_drink_code
+    type: int
+    initial_value: '-1'
+  - id: coffee_drink_target
+    type: std::string
+  # Command queue (see coffee_enqueue): kind and argument of each waiting command, and the kind
+  # (0 = none) and argument of the one running.
+  - id: coffee_queue
+    type: std::vector<std::pair<int, std::string>>
+  - id: coffee_cmd_type
+    type: int
+    initial_value: '0'
+  - id: coffee_cmd_arg
+    type: std::string
+  - id: coffee_setting_item
+    type: int
+    initial_value: '1'
+  - id: coffee_setting_target
+    type: std::string
+  - id: coffee_setting_attempts
+    type: int
+    initial_value: '0'
+  - id: coffee_setting_stuck
+    type: int
+    initial_value: '0'
+  - id: coffee_setting_before
+    type: std::string
+  - id: coffee_drink_before
+    type: int
+    initial_value: '-1'
+  - id: coffee_drink_attempts
+    type: int
+    initial_value: '0'
+  - id: coffee_drink_stuck
+    type: int
+    initial_value: '0'
+  # 0x21.2000 bytes 0-5 (state, item, drink, beans, cup, water) packed: what the knob changes.
+  - id: coffee_display_value
+    type: uint64_t
+    initial_value: '0'
+  - id: coffee_knob_before
+    type: uint64_t
+    initial_value: '0'
+  - id: coffee_knob_attempts
+    type: int
+    initial_value: '0'
+  # Knob step sequence, driven frame by frame in on_frame (see coffee_knob_step).
+  # phase: 0 idle, 1 armed (send the first value after the next real input frame),
+  # 2 first value sent, 3 a later value sent. result: 1 completed, -1 failed.
+  - id: coffee_seq_dir
+    type: int
+    initial_value: '0'
+  - id: coffee_seq_phase
+    type: int
+    initial_value: '0'
+  - id: coffee_seq_values
+    type: std::vector<uint8_t>
+  - id: coffee_seq_next
+    type: int
+    initial_value: '0'
+  - id: coffee_seq_ref
+    type: uint64_t
+    initial_value: '0'
+  - id: coffee_seq_sent_ms
+    type: uint32_t
+    initial_value: '0'
+  - id: coffee_seq_tries
+    type: int
+    initial_value: '0'
+  - id: coffee_seq_result
+    type: int
+    initial_value: '0'
+  # Knob frames queued but not finished sending.
+  - id: coffee_tx_pending
+    type: int
+    initial_value: '0'
+  - id: coffee_last_sent
+    type: uint8_t
+    initial_value: '0'
+  - id: coffee_settle_from
+    type: uint32_t
+    initial_value: '0'
+  # When the knob frames of an attempt were sent.
+  - id: coffee_injected_ms
+    type: uint32_t
+    initial_value: '0'
+  # 0x21.2000 byte 6: LEDs and display mode (0x80 standby, 0x40 awake); byte 7: service message.
+  - id: coffee_display_flags
+    type: uint8_t
+    initial_value: '0'
+  - id: coffee_display_message
+    type: uint8_t
+    initial_value: '0'
+
+bshdbus:
+  id: dbus
+  uart_id: dbus_uart
+  # on_frame is used only for sending, not for decoding (that is done by the sensors below):
+  # the knob frames must go out right after a real input frame of the panel, and the next one
+  # as soon as the display has taken the last, so it has to see every frame.
+  on_frame:
+    - lambda: |-
+        const uint32_t now = millis();
+        // Sends a knob frame: the latest real input frame with the count replaced.
+        auto send_knob = [](uint8_t count) {
+          if (id(coffee_last_inputs).size() != 8)
+            return;
+          uint8_t d[8];
+          std::copy(id(coffee_last_inputs).begin(), id(coffee_last_inputs).end(), d);
+          d[0] = 0;
+          d[1] = count;
+          id(coffee_own_counts).push_back(count);
+          id(coffee_last_sent) = count;
+          id(coffee_seq_sent_ms) = millis();
+          id(coffee_tx_pending)++;
+          const auto queued = id(dbus).send(0x11, 0x1000, d, sizeof(d), 2,
+              [](bshdbus::SendResult result, uint8_t, uint16_t) {
+                if (id(coffee_tx_pending) > 0)
+                  id(coffee_tx_pending)--;
+                if (result != bshdbus::SendResult::SEND_RESULT_OK)
+                  ESP_LOGW("coffee", "Knob frame: %s", LOG_STR_ARG(bshdbus::send_result_to_str(result)));
+              });
+          if (queued != bshdbus::SendResult::SEND_RESULT_OK) {
+            id(coffee_tx_pending)--;
+            id(coffee_own_counts).pop_back();
+            ESP_LOGW("coffee", "Knob frame not queued: %s", LOG_STR_ARG(bshdbus::send_result_to_str(queued)));
+          }
+        };
+        if (id(coffee_seq_phase) >= 2 && now - id(coffee_seq_sent_ms) > 600) {
+          ESP_LOGW("coffee", "Knob sequence: no response to value %d", id(coffee_seq_next));
+          id(coffee_seq_phase) = 0;
+          id(coffee_seq_result) = -1;
+        }
+        if (dest == 0x21 && command == 0x2000 && message.size() >= 3 && message[0] == 0x00)
+          id(coffee_drink_code) = message[2];
+        if (dest == 0x21 && command == 0x2000 && message.size() >= 7) {
+          id(coffee_display_flags) = message[6];
+          if (message.size() >= 8)
+            id(coffee_display_message) = message[7];
+          uint64_t v = 0;
+          for (int i = 0; i < 6; i++)
+            v = (v << 8) | message[i];
+          // The display took the last knob value: send the next one (the panel is silent now).
+          if (id(coffee_seq_phase) >= 2 && v != id(coffee_display_value)) {
+            auto &vals = id(coffee_seq_values);
+            ESP_LOGD("coffee", "Knob value %u taken: drink %u", vals[id(coffee_seq_next) - 1], message[2]);
+            if (id(coffee_seq_next) >= (int) vals.size()) {
+              id(coffee_seq_phase) = 0;
+              id(coffee_seq_result) = 1;
+              ESP_LOGD("coffee", "Knob sequence: complete (%d misses)", id(coffee_seq_tries));
+            } else {
+              send_knob(vals[id(coffee_seq_next)++]);
+              id(coffee_seq_phase) = 3;
+            }
+          }
+          id(coffee_display_value) = v;
+        }
+        if (dest != 0x11 || command != 0x1000 || message.size() != 8)
+          return;
+        // Our own knob frames, in order; coffee_injected_ms becomes the time the last one was seen.
+        auto &own = id(coffee_own_counts);
+        if (!own.empty() && now - id(coffee_injected_ms) > 1000)
+          own.clear();  // not seen on the bus (e.g. a collision)
+        if (!own.empty() && message[0] == 0 && message[1] == own.front()) {
+          own.erase(own.begin());
+          id(coffee_injected_ms) = now;
+          return;
+        }
+        // A resend of our last knob frame (after a missing ACK): never the panel's own count.
+        if (message[0] == 0 && message[1] == id(coffee_last_sent) && now - id(coffee_seq_sent_ms) < 500 &&
+            id(coffee_last_inputs).size() == 8 && message[1] != id(coffee_last_inputs)[1]) {
+          id(coffee_injected_ms) = now;
+          return;
+        }
+        id(coffee_last_inputs) = message;
+        id(coffee_last_inputs_ms) = now;
+        // Knob sequence: the first value goes right after a real input frame. If the display has
+        // not taken it when a real frame arrives after ours went out, it was missed: send it again.
+        // Never queue a copy while one waits: late copies would arrive out of order.
+        // The values only ever go first, second, third (with the panel's own count anywhere in
+        // between), so whatever the mainboard reads, the result is no step or one step.
+        if (id(coffee_seq_phase) == 2 && (id(coffee_tx_pending) > 0 || !own.empty())) {
+          // ours not on the bus yet
+        } else if (id(coffee_seq_phase) == 1 || id(coffee_seq_phase) == 2) {
+          if (id(coffee_seq_phase) == 1) {
+            // A change of the count moves one item, towards where the new value lies as a signed
+            // byte. Out, back, out: count+dir (a step), count-3*dir (a step back), then the panel's
+            // own count when it sends again after its silence (a step out). The path never goes
+            // past the target, so it also works into and at the ends of a list.
+            // The mainboard ignores a change of exactly 2 across 255/0 (1->255, 254->0, 0->254,
+            // 255->1), so no change here is ever 2: the changes are 1, 4 and 3.
+            const int base = static_cast<int8_t>(message[1]);
+            const int dir = id(coffee_seq_dir);
+            if (base - 3 < -128 || base + 3 > 127) {
+              ESP_LOGW("coffee", "Knob sequence: panel count %d too close to the end", base);
+              id(coffee_seq_phase) = 0;
+              id(coffee_seq_result) = -1;
+              return;
+            } else {
+              id(coffee_seq_values).clear();
+              id(coffee_seq_values).push_back(static_cast<uint8_t>(base + dir));
+              id(coffee_seq_values).push_back(static_cast<uint8_t>(base - 3 * dir));
+            }
+            id(coffee_seq_tries) = 0;
+          } else if (++id(coffee_seq_tries) >= 12) {
+            ESP_LOGW("coffee", "Knob sequence: first value missed %d times", id(coffee_seq_tries));
+            id(coffee_seq_phase) = 0;
+            id(coffee_seq_result) = -1;
+            return;
+          }
+          id(coffee_seq_next) = 1;
+          id(coffee_seq_phase) = 2;
+          send_knob(id(coffee_seq_values)[0]);
+        }
+    - output.turn_on: activity_led
+    - delay: 20ms
+    - output.turn_off: activity_led
+
+sensor:
+  - platform: bshdbus
+    dest: 0x21
+    command: 0x2000
+    sensors:
+      - id: bsh_brew_progress
+        name: Brew progress
+        icon: mdi:progress-clock
+        unit_of_measurement: "%"
+        state_class: measurement
+        lambda: |-
+          if (x.size() < 1 || x[0] != 0x01) return NAN;
+          if (x.size() > 1 && x[1] == 255) return 100;
+          return x[1];
+        filters:
+          - filter_out: nan
+          - delta: 0
+      - id: bsh_water_adjustment
+        name: Water adjustment (ml)
+        unit_of_measurement: "mL"
+        state_class: measurement
+        lambda: |-
+          if (x.size() < 1 || x[0] != 0x00) return NAN;
+          return x[5];
+        filters:
+          - filter_out: nan
+          - delta: 0
+      - id: bsh_descale_after
+        name: Descale after
+        icon: mdi:water-alert
+        unit_of_measurement: "cups"
+        state_class: measurement
+        lambda: |-
+          if (x.size() < 2 || x[0] != 0x0A || x[1] != 0x01) return NAN;
+          return (((uint32_t) x[2] << 24) | ((uint32_t) x[3] << 16) | (x[4] << 8) | x[5]);
+        filters:
+          - filter_out: nan
+          - delta: 0
+      - id: bsh_clean_after
+        name: Clean after
+        icon: mdi:spray-bottle
+        unit_of_measurement: "cups"
+        state_class: measurement
+        lambda: |-
+          if (x.size() < 2 || x[0] != 0x0A || x[1] != 0x02) return NAN;
+          return (((uint32_t) x[2] << 24) | ((uint32_t) x[3] << 16) | (x[4] << 8) | x[5]);
+        filters:
+          - filter_out: nan
+          - delta: 0
+      - id: bsh_coffees_total
+        name: No. of coffees
+        icon: mdi:coffee
+        state_class: total_increasing
+        lambda: |-
+          if (x.size() < 2 || x[0] != 0x0A || x[1] != 0x07) return NAN;
+          return (((uint32_t) x[2] << 24) | ((uint32_t) x[3] << 16) | (x[4] << 8) | x[5]);
+        filters:
+          - filter_out: nan
+          - delta: 0
+      - id: bsh_milk_mixes_total
+        name: No. of milk mixes
+        icon: mdi:cup
+        state_class: total_increasing
+        lambda: |-
+          if (x.size() < 2 || x[0] != 0x0A || x[1] != 0x08) return NAN;
+          return (((uint32_t) x[2] << 24) | ((uint32_t) x[3] << 16) | (x[4] << 8) | x[5]);
+        filters:
+          - filter_out: nan
+          - delta: 0
+      - id: bsh_hot_water_total
+        name: Amount of hot water
+        unit_of_measurement: "L"
+        device_class: water
+        state_class: total_increasing
+        lambda: |-
+          if (x.size() < 2 || x[0] != 0x0A || x[1] != 0x09) return NAN;
+          return (((uint32_t) x[2] << 24) | ((uint32_t) x[3] << 16) | (x[4] << 8) | x[5]);
+        filters:
+          - filter_out: nan
+          - delta: 0
+  - platform: bshdbus
+    dest: 0x11
+    command: 0x1000
+    sensors:
+      - id: bsh_brew_volume
+        name: Coffee this brew
+        icon: mdi:coffee
+        unit_of_measurement: "mL"
+        device_class: volume
+        state_class: measurement
+        accuracy_decimals: 0
+        lambda: return x[2];
+        filters:
+          - lambda: |-
+              // Total of the counter while State reads "Brewing", wrapping at 256.
+              static bool running = false, started = false;
+              static float total = 0, last = 0;
+              const bool open = id(bsh_state).has_state() && id(bsh_state).state == "Brewing";
+              if (open && !running) { running = started = true; total = 0; }
+              else if (open) { float step = fmodf(x - last, 256); if (step < 0) step += 256; total += step; }
+              else running = false;
+              last = x;
+              if (!started) return {};
+              return total;
+          - calibrate_linear:
+              method: exact
+              datapoints:
+                - 0 -> 0
+                - 258 -> 68
+                - 508 -> 183
+          - throttle: 1000ms
+          - delta: 0
+      - id: bsh_knob
+        name: Knob counter (raw)
+        icon: mdi:knob
+        entity_category: diagnostic
+        lambda: return x[1];
+        filters:
+          - delta: 0
+      - id: bsh_flow_counter
+        name: Flow counter (raw)
+        icon: mdi:water-pump
+        entity_category: diagnostic
+        lambda: return x[2];
+        filters:
+          - throttle: 1000ms
+          - delta: 0
+
+binary_sensor:
+  - platform: bshdbus
+    dest: 0x21
+    command: 0x2000
+    binary_sensors:
+      - id: bsh_steamer
+        name: Steam LED
+        icon: mdi:kettle-steam
+        lambda: return ((x[6] >> 3) & 1);
+      - id: bsh_start_flashing
+        name: Start button flashing
+        icon: mdi:gesture-tap-button
+        lambda: return ((x[6] >> 5) & 1);
+      - id: bsh_start_led
+        name: Start LED
+        icon: mdi:play-circle
+        lambda: return ((x[6] >> 1) & 1);
+      - id: bsh_profile_led
+        name: Profile LED
+        icon: mdi:account-circle
+        lambda: return ((x[6] >> 2) & 1);
+
+text_sensor:
+  - platform: bshdbus
+    dest: 0x21
+    command: 0x2000
+    text_sensors:
+      - id: bsh_state
+        name: State
+        # When the machine has started (or this device has), read the Info statistics once.
+        on_value:
+          - lambda: |-
+              static std::string prev;
+              const bool from_start = prev.empty() || prev == "Initializing" || prev == "Switched off";
+              const bool start = x == "Drink selection" && from_start;
+              if (x != prev) prev = x;
+              if (start) id(coffee_info_start).execute();
+        lambda: return std::to_string(x[0]);
+        filters:
+          - map:
+            - 0 -> Drink selection
+            - 1 -> Brewing
+            - 2 -> Initializing
+            - 3 -> Shutting down
+            - 4 -> Switched off
+            - 10 -> Info
+            - 23 -> Cleaning and service
+            - 26 -> User profiles
+            - 28 -> Milk system rinse
+          - lambda: |-
+              // Only on change: the bus repeats every value every 61 ms.
+              static std::string last;
+              static bool seen = false;
+              if (seen && x == last) return {};
+              seen = true;
+              last = x;
+              return x;
+      - id: bsh_menu
+        name: Menu
+        lambda: |-
+          if (x.size() > 0 && x[0] == 10) return std::string("Info");
+          if (x.size() > 0 && x[0] == 1) return std::string("Brewing");
+          if (x.size() > 0 && x[0] == 28) return std::string("Milk system rinse");
+          return std::to_string((uint16_t)((x[0] << 8) | x[1]));
+        filters:
+          - map:
+            - 0 -> Drink
+            - 1 -> Bean amount
+            - 2 -> Cup size
+            - 3 -> Additional water
+            - 10 -> Info
+            - 23 -> Cleaning and service
+            - 5888 -> Short rinse milk system
+            - 5889 -> Calc'n'clean
+            - 5890 -> Descale
+            - 5891 -> Clean
+            - 6657 -> User 1
+            - 6658 -> User 2
+            - 6659 -> User 3
+            - 6660 -> User 4
+            - 6661 -> User 5
+            - 6662 -> User 6
+          - lambda: |-
+              // Only on change: the bus repeats every value every 61 ms.
+              static std::string last;
+              static bool seen = false;
+              if (seen && x == last) return {};
+              seen = true;
+              last = x;
+              return x;
+      - id: bsh_rinse_step
+        name: Milk rinse step
+        icon: mdi:cup-water
+        lambda: |-
+          if (x.size() < 1 || x[0] != 0x1C) return std::string();
+          if (x.size() > 1 && x[1] == 255) return std::string("Done");
+          return std::to_string(x[2]);
+        filters:
+          - lambda: |-
+              if (x.empty()) return {};
+              return x;
+          - map:
+            - 0 -> Rinsing
+            - 1 -> Waiting for start
+          - lambda: |-
+              // Only on change: the bus repeats every value every 61 ms.
+              static std::string last;
+              static bool seen = false;
+              if (seen && x == last) return {};
+              seen = true;
+              last = x;
+              return x;
+      - id: bsh_drink_type
+        name: Drink type
+        lambda: |-
+          if (x.size() < 1 || x[0] != 0x00) return std::string();
+          return std::to_string(x[2]);
+        filters:
+          - lambda: |-
+              if (x.empty()) return {};
+              return x;
+          - map:
+            - 0 -> 2x Espresso
+            - 1 -> 2x Coffee
+            - 2 -> Espresso
+            - 3 -> Coffee
+            - 5 -> Macchiato
+            - 6 -> Cappuccino
+            - 8 -> Milk froth
+            - 9 -> Warm milk
+            - 10 -> Hot water
+          - lambda: |-
+              // Only on change: the bus repeats every value every 61 ms.
+              static std::string last;
+              static bool seen = false;
+              if (seen && x == last) return {};
+              seen = true;
+              last = x;
+              return x;
+      - id: bsh_coffee_amount
+        name: Coffee amount
+        lambda: |-
+          if (x.size() < 1 || x[0] != 0x00) return std::string();
+          return std::to_string(x[3]);
+        filters:
+          - lambda: |-
+              if (x.empty()) return {};
+              return x;
+          - map:
+            # The double drinks (2x Espresso, 2x Coffee) use 32-36 for 1-5 beans
+            - 32 -> 1 bean
+            - 33 -> 2 beans
+            - 34 -> 3 beans
+            - 35 -> 4 beans
+            - 36 -> 5 beans
+            - 56 -> 1 bean
+            - 57 -> 2 beans
+            - 58 -> 3 beans
+            - 59 -> 4 beans
+            - 60 -> 5 beans
+            - 61 -> 2 x 1 bean
+            - 62 -> 2 x 3 beans
+            - 63 -> 2 x 5 beans
+            - 255 -> Ground coffee
+          - lambda: |-
+              // Only on change: the bus repeats every value every 61 ms.
+              static std::string last;
+              static bool seen = false;
+              if (seen && x == last) return {};
+              seen = true;
+              last = x;
+              return x;
+      - id: bsh_cup_size
+        name: Cup size
+        lambda: |-
+          if (x.size() < 1 || x[0] != 0x00) return std::string();
+          return std::to_string(x[4]);
+        filters:
+          - lambda: |-
+              if (x.empty()) return {};
+              return x;
+          - map:
+            - 1 -> Small
+            - 2 -> Medium
+            - 3 -> Large
+            - 9 -> Small +
+            - 10 -> Medium +
+            - 11 -> Large +
+            - 17 -> Small -
+            - 18 -> Medium -
+            - 19 -> Large -
+          - lambda: |-
+              // Only on change: the bus repeats every value every 61 ms.
+              static std::string last;
+              static bool seen = false;
+              if (seen && x == last) return {};
+              seen = true;
+              last = x;
+              return x;
+      - id: bsh_service_message
+        name: Service message
+        lambda: |-
+          if (x.size() < 1 || x[0] != 0x00) return std::string();
+          return std::to_string(x[7]);
+        filters:
+          - lambda: |-
+              if (x.empty()) return {};
+              return x;
+          - map:
+            - 0 -> None
+            - 1 -> Replace brewing unit, close door
+            - 4 -> Refill water tank
+            - 7 -> Empty drip tray
+            - 8 -> Replace drip tray
+            - 9 -> Max 2 spoons
+            - 10 -> Position swivel arm
+            - 14 -> Refill bean container
+            - 20 -> Service - Calc'n'Clean
+          - lambda: |-
+              // Only on change: the bus repeats every value every 61 ms.
+              static std::string last;
+              static bool seen = false;
+              if (seen && x == last) return {};
+              seen = true;
+              last = x;
+              return x;
+      - id: bsh_filter
+        name: Water filter
+        icon: mdi:filter
+        lambda: |-
+          if (x.size() < 2 || x[0] != 0x0A || x[1] != 0x03) return std::string();
+          return std::to_string((((uint32_t) x[2] << 24) | ((uint32_t) x[3] << 16) | (x[4] << 8) | x[5]));
+        filters:
+          - lambda: |-
+              if (x.empty()) return {};
+              return x;
+          - map:
+            - 4294967295 -> No filter
+          - lambda: |-
+              // Only on change: the bus repeats every value every 61 ms.
+              static std::string last;
+              static bool seen = false;
+              if (seen && x == last) return {};
+              seen = true;
+              last = x;
+              return x;
+  - platform: bshdbus
+    dest: 0x11
+    command: 0x1000
+    text_sensors:
+      - id: bsh_button
+        name: Button
+        icon: mdi:gesture-tap-button
+        entity_category: diagnostic
+        lambda: return std::to_string(x[0]);
+        filters:
+          - map:
+            - 0 -> None
+            - 1 -> Start
+            - 2 -> Profile
+            - 4 -> Up
+            - 8 -> Cleaning
+            - 16 -> Down
+            - 32 -> Info
+            - 64 -> Steam
+          - lambda: |-
+              // Only on change: the bus repeats every value every 61 ms.
+              static std::string last;
+              static bool seen = false;
+              if (seen && x == last) return {};
+              seen = true;
+              last = x;
+              return x;
+
+script:
+  # Injects one input frame 0x11.1000: a copy of the latest real one, with the given button bits
+  # in byte 0. The knob counter (byte 1) can be moved by `knob` steps, but see the note at the end. Bytes 2-7 (flow meter, pump,
+  # analog value) stay as the machine sent them. Never retried: a lost ACK may still be a press.
+  # Only sent on screens where no water flows, so a stale flow counter cannot be misread.
+  - id: coffee_inject
+    mode: queued
+    max_runs: 4
+    parameters:
+      buttons: int
+      knob: int
+      what: string
+    then:
+      - if:
+          condition:
+            lambda: |-
+              const std::string &s = id(bsh_state).state;
+              const bool quiet = s == "Drink selection" || s == "Info" || s == "Cleaning and service" ||
+                                 s == "User profiles" ||
+                                 (s == "Milk system rinse" && id(bsh_rinse_step).state != "Rinsing");
+              return quiet && id(coffee_last_inputs).size() == 8 && millis() - id(coffee_last_inputs_ms) < 500;
+          then:
+            - bshdbus.send:
+                id: dbus
+                dest: 0x11
+                command: 0x1000
+                data: !lambda |-
+                  std::vector<uint8_t> d = id(coffee_last_inputs);
+                  d[0] = buttons;
+                  d[1] = static_cast<uint8_t>(d[1] + knob);
+                  return d;
+                on_sent:
+                  - logger.log:
+                      format: "%s: sent and confirmed"
+                      level: INFO
+                      args: [what.c_str()]
+                on_error:
+                  - logger.log:
+                      format: "%s: failed: %s"
+                      level: WARN
+                      args: [what.c_str(), LOG_STR_ARG(bshdbus::send_result_to_str(error))]
+          else:
+            - logger.log:
+                format: "%s: not sent (state '%s', or no recent input frame)"
+                level: WARN
+                args: [what.c_str(), id(bsh_state).state.c_str()]
+
+  # In standby (0x21.2000 byte 6 bit 7), or with a service message showing (byte 7), the display
+  # takes the first input only to wake up or dismiss the message, so a knob step would be lost.
+  # Send Up first, which does nothing else on the menu item "Drink" (where the display returns).
+  - id: coffee_wake
+    mode: single
+    then:
+      - if:
+          condition:
+            lambda: return (id(coffee_display_flags) & 0x80) != 0 || id(coffee_display_message) != 0;
+          then:
+            - script.execute: {id: coffee_inject, buttons: 0x04, knob: 0, what: "Up (wake display)"}
+            - wait_until:
+                condition:
+                  lambda: return (id(coffee_display_flags) & 0x80) == 0 && id(coffee_display_message) == 0;
+                timeout: 1500ms
+            - delay: 200ms
+
+  # One knob step, checked. The machine counts every change of the knob count (0x11.1000
+  # byte 1) as one step, towards where the new value lies as a signed byte. An injected value is
+  # either taken (the next display frame changes, and the panel then sends nothing for about
+  # 500 ms) or missed (the panel's next frame comes first). So the first value is repeated after
+  # each real frame until taken; the rest follow, each as soon as the display took the last, in
+  # the panel's silence (see on_frame). Then wait for the panel to send again, and check that the
+  # display (0x21.2000 bytes 0-5) changed; if not, try again, at most 4 times.
+  - id: coffee_knob_step
+    mode: single
+    parameters:
+      step: int
+    then:
+      - if:
+          condition:
+            lambda: |-
+              const std::string &s = id(bsh_state).state;
+              const bool quiet = s == "Drink selection" || s == "Info" || s == "Cleaning and service" ||
+                     s == "User profiles" ||
+                     (s == "Milk system rinse" && id(bsh_rinse_step).state != "Rinsing");
+              // At the end of the list the first step cannot change the display, so do nothing.
+              const bool at_end = s == "Drink selection" && id(bsh_menu).state == "Drink" &&
+                     ((step > 0 && id(coffee_drink_code) == 10) || (step < 0 && id(coffee_drink_code) == 0));
+              if (at_end) ESP_LOGI("coffee", "Knob %+d: already at the end of the drink list", step);
+              return quiet && !at_end;
+          then:
+            - script.execute: coffee_wake
+            - script.wait: coffee_wake
+            - lambda: |-
+                id(coffee_knob_before) = id(coffee_display_value);
+                id(coffee_knob_attempts) = 0;
+            - while:
+                condition:
+                  lambda: |-
+                    return id(coffee_display_value) == id(coffee_knob_before) && id(coffee_knob_attempts) < 4;
+                then:
+                  - lambda: |-
+                      id(coffee_knob_attempts)++;
+                      id(coffee_seq_dir) = step;
+                      id(coffee_seq_result) = 0;
+                      id(coffee_seq_phase) = 1;
+                  - wait_until:
+                      condition:
+                        lambda: return id(coffee_seq_phase) == 0;
+                      timeout: 3s
+                  - lambda: |-
+                      if (id(coffee_seq_phase) != 0) {
+                        ESP_LOGW("coffee", "Knob sequence: timed out in phase %d", id(coffee_seq_phase));
+                        id(coffee_seq_phase) = 0;
+                      }
+                      id(coffee_settle_from) = millis();
+                  # The panel sends again after its silence; the display frame after that is current
+                  - wait_until:
+                      condition:
+                        lambda: return id(coffee_last_inputs_ms) > id(coffee_settle_from);
+                      timeout: 2s
+                  - delay: 150ms
+            - lambda: |-
+                if (id(coffee_display_value) != id(coffee_knob_before))
+                  ESP_LOGI("coffee", "Knob %+d: done after %d attempts", step, id(coffee_knob_attempts));
+                else
+                  ESP_LOGW("coffee", "Knob %+d: no change after %d attempts", step, id(coffee_knob_attempts));
+          else:
+            - logger.log:
+                format: "Knob: not sent (state '%s')"
+                level: WARN
+                args: [id(bsh_state).state.c_str()]
+
+  # Sets the drink type with the knob, one step (see coffee_knob_step) at a time, checking the
+  # drink shown after each and stepping towards the target.
+  # Drink codes rise in knob order (2x Espresso 0, 2x Coffee 1, Espresso 2, Coffee 3, ...).
+  - id: coffee_drink_control
+    mode: restart
+    then:
+      - script.execute: coffee_wake
+      - script.wait: coffee_wake
+      # The knob only changes the drink on the menu item "Drink": go up to it first.
+      - lambda: id(coffee_drink_attempts) = 0;
+      - while:
+          condition:
+            lambda: |-
+              return id(bsh_state).state == "Drink selection" && id(bsh_menu).state != "Drink" &&
+                     id(coffee_drink_attempts) < 4;
+          then:
+            - lambda: id(coffee_drink_attempts)++;
+            - script.execute: {id: coffee_inject, buttons: 0x04, knob: 0, what: "Up (to Drink)"}
+            - delay: 600ms
+      - lambda: |-
+          id(coffee_drink_attempts) = 0;
+          id(coffee_drink_stuck) = 0;
+      - while:
+          condition:
+            lambda: |-
+              return id(bsh_state).state == "Drink selection" && id(bsh_menu).state == "Drink" &&
+                     id(bsh_drink_type).state != id(coffee_drink_target) &&
+                     id(coffee_drink_attempts) < 30 && id(coffee_drink_stuck) < 8;
+          then:
+            - lambda: |-
+                static const std::map<std::string, int> codes = {
+                    {"2x Espresso", 0}, {"2x Coffee", 1}, {"Espresso", 2}, {"Coffee", 3}, {"Macchiato", 5}, {"Cappuccino", 6},
+                    {"Milk froth", 8}, {"Warm milk", 9}, {"Hot water", 10}};
+                const auto it = codes.find(id(coffee_drink_target));
+                const int step = (it != codes.end() && it->second < id(coffee_drink_code)) ? -1 : 1;
+                id(coffee_drink_before) = id(coffee_drink_code);
+                id(coffee_drink_attempts)++;
+                ESP_LOGI("coffee", "Drink: attempt %d, %s -> %s, step %+d", id(coffee_drink_attempts),
+                         id(bsh_drink_type).state.c_str(), id(coffee_drink_target).c_str(), step);
+                id(coffee_seq_dir) = step;
+            - script.execute: {id: coffee_knob_step, step: !lambda return id(coffee_seq_dir);}
+            - script.wait: coffee_knob_step
+            - lambda: |-
+                if (id(coffee_drink_code) == id(coffee_drink_before))
+                  id(coffee_drink_stuck)++;
+                else
+                  id(coffee_drink_stuck) = 0;
+      - lambda: |-
+          // Done: a new drink from now on is queued, not taken over by this run
+          id(coffee_cmd_type) = 0;
+          if (id(bsh_drink_type).state == id(coffee_drink_target))
+            ESP_LOGI("coffee", "Drink: %s after %d attempts", id(coffee_drink_target).c_str(),
+                     id(coffee_drink_attempts));
+          else
+            ESP_LOGW("coffee", "Drink: gave up on %s after %d attempts (state '%s', menu '%s', drink '%s')",
+                     id(coffee_drink_target).c_str(), id(coffee_drink_attempts), id(bsh_state).state.c_str(),
+                     id(bsh_menu).state.c_str(), id(bsh_drink_type).state.c_str());
+
+  # Sets bean amount (item 1) or cup size (item 2) with the knob, like coffee_drink_control:
+  # Up/Down to the menu item, then one checked knob step at a time towards the target, then back
+  # up to "Drink". The knob order is the order of the options below, the same on every drink that
+  # has the setting (mapped 2026-12-09); the double drinks have no "2 x" bean amounts, and Milk
+  # froth, Warm milk and Hot water have neither setting.
+  - id: coffee_setting_control
+    mode: restart
+    then:
+      - script.execute: coffee_wake
+      - script.wait: coffee_wake
+      - lambda: id(coffee_setting_attempts) = 0;
+      - while:
+          condition:
+            lambda: |-
+              static const std::vector<std::string> items = {"Drink", "Bean amount", "Cup size", "Additional water"};
+              return id(bsh_state).state == "Drink selection" &&
+                     id(bsh_menu).state != items[id(coffee_setting_item)] && id(coffee_setting_attempts) < 5;
+          then:
+            - lambda: |-
+                static const std::vector<std::string> items = {"Drink", "Bean amount", "Cup size", "Additional water"};
+                id(coffee_setting_attempts)++;
+                const auto it = std::find(items.begin(), items.end(), id(bsh_menu).state);
+                const bool up = it != items.end() && (it - items.begin()) > id(coffee_setting_item);
+                id(coffee_seq_dir) = up ? 0x04 : 0x10;
+            - script.execute:
+                id: coffee_inject
+                buttons: !lambda return id(coffee_seq_dir);
+                knob: 0
+                what: "Up/Down (to setting)"
+            - delay: 600ms
+      - lambda: |-
+          id(coffee_setting_attempts) = 0;
+          id(coffee_setting_stuck) = 0;
+      - while:
+          condition:
+            lambda: |-
+              static const std::vector<std::string> items = {"Drink", "Bean amount", "Cup size"};
+              std::string cur = id(coffee_setting_item) == 1 ? id(bsh_coffee_amount).state : id(bsh_cup_size).state;
+              // A cup size may carry the drink's own fine adjustment ("Large +"): the knob only picks the size
+              if (id(coffee_setting_item) == 2 && cur.size() > 2 && (cur.compare(cur.size() - 2, 2, " +") == 0 || cur.compare(cur.size() - 2, 2, " -") == 0)) cur.resize(cur.size() - 2);
+              return id(bsh_state).state == "Drink selection" && id(bsh_menu).state == items[id(coffee_setting_item)] &&
+                     cur != id(coffee_setting_target) && id(coffee_setting_attempts) < 15 && id(coffee_setting_stuck) < 4;
+          then:
+            - lambda: |-
+                static const std::vector<std::string> beans = {"1 bean", "2 beans", "3 beans", "4 beans", "5 beans",
+                    "2 x 1 bean", "2 x 3 beans", "2 x 5 beans"};
+                static const std::vector<std::string> cups = {"Small", "Medium", "Large"};
+                const auto &order = id(coffee_setting_item) == 1 ? beans : cups;
+                std::string cur = id(coffee_setting_item) == 1 ? id(bsh_coffee_amount).state : id(bsh_cup_size).state;
+                // A cup size may carry the drink's own fine adjustment ("Large +"): the knob only picks the size
+                if (id(coffee_setting_item) == 2 && cur.size() > 2 && (cur.compare(cur.size() - 2, 2, " +") == 0 || cur.compare(cur.size() - 2, 2, " -") == 0)) cur.resize(cur.size() - 2);
+                const auto c = std::find(order.begin(), order.end(), cur);
+                const auto t = std::find(order.begin(), order.end(), id(coffee_setting_target));
+                id(coffee_setting_attempts)++;
+                if (c == order.end() || t == order.end()) {
+                  ESP_LOGW("coffee", "Setting: cannot step from '%s' to '%s'", cur.c_str(), id(coffee_setting_target).c_str());
+                  id(coffee_setting_stuck) = 99;
+                  id(coffee_seq_dir) = 0;
+                  return;
+                }
+                id(coffee_seq_dir) = t > c ? 1 : -1;
+                id(coffee_setting_before) = cur;
+                ESP_LOGI("coffee", "Setting: attempt %d, %s -> %s, step %+d", id(coffee_setting_attempts), cur.c_str(),
+                         id(coffee_setting_target).c_str(), id(coffee_seq_dir));
+            - if:
+                condition:
+                  lambda: return id(coffee_seq_dir) != 0;
+                then:
+                  - script.execute: {id: coffee_knob_step, step: !lambda return id(coffee_seq_dir);}
+                  - script.wait: coffee_knob_step
+                  - lambda: |-
+                      std::string cur = id(coffee_setting_item) == 1 ? id(bsh_coffee_amount).state : id(bsh_cup_size).state;
+                      // A cup size may carry the drink's own fine adjustment ("Large +"): the knob only picks the size
+                      if (id(coffee_setting_item) == 2 && cur.size() > 2 && (cur.compare(cur.size() - 2, 2, " +") == 0 || cur.compare(cur.size() - 2, 2, " -") == 0)) cur.resize(cur.size() - 2);
+                      if (cur == id(coffee_setting_before)) id(coffee_setting_stuck)++;
+                      else id(coffee_setting_stuck) = 0;
+      - lambda: |-
+          // Done: a new value from now on is queued, not taken over by this run
+          id(coffee_cmd_type) = 0;
+          std::string cur = id(coffee_setting_item) == 1 ? id(bsh_coffee_amount).state : id(bsh_cup_size).state;
+          // A cup size may carry the drink's own fine adjustment ("Large +"): the knob only picks the size
+          if (id(coffee_setting_item) == 2 && cur.size() > 2 && (cur.compare(cur.size() - 2, 2, " +") == 0 || cur.compare(cur.size() - 2, 2, " -") == 0)) cur.resize(cur.size() - 2);
+          if (cur == id(coffee_setting_target))
+            ESP_LOGI("coffee", "Setting: %s after %d attempts", cur.c_str(), id(coffee_setting_attempts));
+          else
+            ESP_LOGW("coffee", "Setting: gave up on %s after %d attempts (state '%s', menu '%s', value '%s')",
+                     id(coffee_setting_target).c_str(), id(coffee_setting_attempts), id(bsh_state).state.c_str(),
+                     id(bsh_menu).state.c_str(), cur.c_str());
+      # Back up to "Drink", so the screen shows the drink again.
+      - lambda: id(coffee_setting_attempts) = 0;
+      - while:
+          condition:
+            lambda: |-
+              return id(bsh_state).state == "Drink selection" && id(bsh_menu).state != "Drink" &&
+                     id(coffee_setting_attempts) < 4;
+          then:
+            - lambda: id(coffee_setting_attempts)++;
+            - script.execute: {id: coffee_inject, buttons: 0x04, knob: 0, what: "Up (to Drink)"}
+            - delay: 600ms
+
+  # Once after the machine (or this device) has started: open both Info screens so the
+  # statistics (descale/clean after, No. of coffees, milk mixes, hot water) are read, then close.
+  - id: coffee_info_start
+    mode: single
+    then:
+      - delay: 5s
+      - wait_until:
+          condition:
+            lambda: return id(bsh_state).state == "Drink selection" && id(bsh_menu).state == "Drink";
+          timeout: 60s
+      - if:
+          condition:
+            lambda: return id(bsh_state).state == "Drink selection" && id(bsh_menu).state == "Drink";
+          then:
+            - script.execute: {id: coffee_enqueue, kind: 6, arg: ""}
+  - id: coffee_info_cycle
+    mode: single
+    then:
+      - if:
+          condition:
+            lambda: return id(bsh_state).state == "Drink selection" && id(bsh_menu).state == "Drink";
+          then:
+            - logger.log: {format: "Start-up: reading the Info statistics", tag: coffee, level: INFO}
+            - script.execute: coffee_wake
+            - script.wait: coffee_wake
+            - script.execute: {id: coffee_inject, buttons: 0x20, knob: 0, what: "Info (start-up)"}
+            - wait_until:
+                condition:
+                  lambda: return id(bsh_state).state == "Info";
+                timeout: 3s
+            - delay: 3s
+            - script.execute: {id: coffee_inject, buttons: 0x10, knob: 0, what: "Down (start-up, Info page 2)"}
+            - delay: 3s
+            - if:
+                condition:
+                  lambda: return id(bsh_state).state == "Info";
+                then:
+                  - script.execute: {id: coffee_inject, buttons: 0x20, knob: 0, what: "Info (start-up, close)"}
+
+  # Every command (selects, buttons, knob buttons, the start-up Info reading) goes through this
+  # queue, so each finishes before the next starts. Kinds: 1 drink, 2 bean amount, 3 cup size
+  # (argument: the value), 4 button (its name), 5 plain knob step ("+1"/"-1"), 6 Info reading,
+  # 7 knob on the drink list ("+1"/"-1", turned into a drink by counting from the last drink
+  # queued or being set, not from the display, which flickers during a step).
+  # A new value for the same setting as the last command waiting replaces it; for the setting
+  # being set right now (with nothing waiting), it becomes that run's new target.
+  - id: coffee_enqueue
+    mode: queued
+    max_runs: 10
+    parameters:
+      kind: int
+      arg: string
+    then:
+      - lambda: |-
+          static const std::vector<std::string> drinks = {"2x Espresso", "2x Coffee", "Espresso", "Coffee",
+              "Macchiato", "Cappuccino", "Milk froth", "Warm milk", "Hot water"};
+          auto &q = id(coffee_queue);
+          const int running = id(coffee_cmd_type);
+          int k = kind;
+          std::string a = arg;
+          if (k == 7) {
+            // On the drink list after what is waiting (or running), or on the screen now?
+            bool on_list;
+            std::string base;
+            if (!q.empty()) {
+              on_list = q.back().first >= 1 && q.back().first <= 3;
+            } else if (running >= 1 && running <= 3) {
+              on_list = true;
+            } else {
+              on_list = id(bsh_state).state == "Drink selection" && id(bsh_menu).state == "Drink";
+            }
+            for (auto it = q.rbegin(); it != q.rend() && base.empty(); ++it)
+              if (it->first == 1) base = it->second;
+            if (base.empty() && running == 1) base = id(coffee_drink_target);
+            if (base.empty()) base = id(bsh_drink_type).state;
+            const auto it = std::find(drinks.begin(), drinks.end(), base);
+            if (!on_list || it == drinks.end()) {
+              k = 5;
+            } else {
+              const int i = static_cast<int>(it - drinks.begin()) + atoi(a.c_str());
+              if (i < 0 || i >= static_cast<int>(drinks.size())) {
+                ESP_LOGI("coffee", "Queue: knob %s, already at the end of the drink list (%s)", a.c_str(), base.c_str());
+                return;
+              }
+              k = 1;
+              a = drinks[i];
+            }
+          }
+          if (k >= 1 && k <= 3 && !q.empty() && q.back().first == k) {
+            ESP_LOGI("coffee", "Queue: %d %s replaces the waiting %s", k, a.c_str(), q.back().second.c_str());
+            q.back().second = a;
+          } else if (k >= 1 && k <= 3 && q.empty() && running == k) {
+            ESP_LOGI("coffee", "Queue: %d %s is the new target of the run in progress", k, a.c_str());
+            if (k == 1) id(coffee_drink_target) = a;
+            else id(coffee_setting_target) = a;
+          } else if (q.size() >= 12) {
+            ESP_LOGW("coffee", "Queue: full, %d %s dropped", k, a.c_str());
+          } else {
+            q.emplace_back(k, a);
+            ESP_LOGI("coffee", "Queue: %d %s added (%u waiting)", k, a.c_str(), (unsigned) q.size());
+          }
+          if (!id(coffee_queue_run).is_running()) id(coffee_queue_run).execute();
+
+  - id: coffee_queue_run
+    mode: single
+    then:
+      - while:
+          condition:
+            lambda: return !id(coffee_queue).empty();
+          then:
+            - lambda: |-
+                auto &q = id(coffee_queue);
+                const auto c = q.front();
+                q.erase(q.begin());
+                id(coffee_cmd_type) = c.first;
+                id(coffee_cmd_arg) = c.second;
+                if (c.first == 1) id(coffee_drink_target) = c.second;
+                if (c.first == 2 || c.first == 3) {
+                  id(coffee_setting_item) = c.first - 1;
+                  id(coffee_setting_target) = c.second;
+                }
+                ESP_LOGI("coffee", "Queue: running %d %s (%u waiting)", c.first, c.second.c_str(), (unsigned) q.size());
+            - if:
+                condition:
+                  lambda: return id(coffee_cmd_type) == 1;
+                then:
+                  - script.execute: coffee_drink_control
+                  - script.wait: coffee_drink_control
+            - if:
+                condition:
+                  lambda: return id(coffee_cmd_type) == 2 || id(coffee_cmd_type) == 3;
+                then:
+                  - script.execute: coffee_setting_control
+                  - script.wait: coffee_setting_control
+            - if:
+                condition:
+                  lambda: return id(coffee_cmd_type) == 4;
+                then:
+                  - script.execute:
+                      id: coffee_inject
+                      buttons: !lambda |-
+                        static const std::map<std::string, int> bits = {{"Start", 0x01}, {"Profile", 0x02},
+                            {"Up", 0x04}, {"Cleaning", 0x08}, {"Down", 0x10}, {"Info", 0x20}, {"Steam", 0x40}};
+                        const auto it = bits.find(id(coffee_cmd_arg));
+                        return it != bits.end() ? it->second : 0;
+                      knob: 0
+                      what: !lambda return id(coffee_cmd_arg);
+                  - script.wait: coffee_inject
+                  # Let the display react before the next command reads it
+                  - delay: 500ms
+            - if:
+                condition:
+                  lambda: return id(coffee_cmd_type) == 5;
+                then:
+                  - script.execute: {id: coffee_knob_step, step: !lambda return atoi(id(coffee_cmd_arg).c_str());}
+                  - script.wait: coffee_knob_step
+            - if:
+                condition:
+                  lambda: return id(coffee_cmd_type) == 6;
+                then:
+                  - script.execute: coffee_info_cycle
+                  - script.wait: coffee_info_cycle
+            - lambda: id(coffee_cmd_type) = 0;
+
+select:
+  # Choosing a drink here turns the knob until the machine shows it (drink selection screen only).
+  - platform: template
+    id: coffee_drink_select
+    name: "Set drink"
+    icon: mdi:coffee
+    options: [2x Espresso, 2x Coffee, Espresso, Coffee, Macchiato, Cappuccino, Milk froth, Warm milk, Hot water]
+    update_interval: 1s
+    lambda: |-
+      const std::string &d = id(bsh_drink_type).state;
+      if (id(coffee_drink_select).has_option(d))
+        return d;
+      return {};
+    set_action:
+      - script.execute: {id: coffee_enqueue, kind: 1, arg: !lambda return x;}
+  # Bean amount and cup size, the same way (knob order as mapped on Coffee).
+  - platform: template
+    id: coffee_beans_select
+    name: "Set bean amount"
+    icon: mdi:coffee-maker
+    options: [1 bean, 2 beans, 3 beans, 4 beans, 5 beans, 2 x 1 bean, 2 x 3 beans, 2 x 5 beans]
+    update_interval: 1s
+    lambda: |-
+      const std::string &d = id(bsh_coffee_amount).state;
+      if (id(coffee_beans_select).has_option(d))
+        return d;
+      return {};
+    set_action:
+      - script.execute: {id: coffee_enqueue, kind: 2, arg: !lambda return x;}
+  - platform: template
+    id: coffee_cup_select
+    name: "Set cup size"
+    icon: mdi:cup
+    options: [Small, Medium, Large]
+    update_interval: 1s
+    lambda: |-
+      // Without the drink's fine adjustment ("Medium +" is Medium)
+      std::string d = id(bsh_cup_size).state;
+      if (d.size() > 2 && (d.compare(d.size() - 2, 2, " +") == 0 || d.compare(d.size() - 2, 2, " -") == 0)) d.resize(d.size() - 2);
+      if (id(coffee_cup_select).has_option(d))
+        return d;
+      return {};
+    set_action:
+      - script.execute: {id: coffee_enqueue, kind: 3, arg: !lambda return x;}
+
+button:
+  - platform: template
+    id: coffee_press_start
+    name: "Press Start"
+    icon: mdi:play
+    on_press:
+      - script.execute: {id: coffee_enqueue, kind: 4, arg: "Start"}
+  - platform: template
+    id: coffee_press_profile
+    name: "Press Profile"
+    icon: mdi:account
+    on_press:
+      - script.execute: {id: coffee_enqueue, kind: 4, arg: "Profile"}
+  - platform: template
+    id: coffee_press_up
+    name: "Press Up"
+    icon: mdi:chevron-up
+    on_press:
+      - script.execute: {id: coffee_enqueue, kind: 4, arg: "Up"}
+  - platform: template
+    id: coffee_press_cleaning
+    name: "Press Cleaning"
+    icon: mdi:water-sync
+    on_press:
+      - script.execute: {id: coffee_enqueue, kind: 4, arg: "Cleaning"}
+  - platform: template
+    id: coffee_press_down
+    name: "Press Down"
+    icon: mdi:chevron-down
+    on_press:
+      - script.execute: {id: coffee_enqueue, kind: 4, arg: "Down"}
+  - platform: template
+    id: coffee_press_info
+    name: "Press Info"
+    icon: mdi:information-outline
+    on_press:
+      - script.execute: {id: coffee_enqueue, kind: 4, arg: "Info"}
+  - platform: template
+    id: coffee_press_steam
+    name: "Press Steam"
+    icon: mdi:kettle-steam
+    on_press:
+      - script.execute: {id: coffee_enqueue, kind: 4, arg: "Steam"}
+  # The knob is turned by the drink control (script coffee_drink_control, select "Set drink"),
+  # and one step at a time by these (through the command queue, see coffee_enqueue).
+  - platform: template
+    id: coffee_knob_forward
+    name: "Knob forward"
+    icon: mdi:rotate-right
+    on_press:
+      # On the drink list this becomes the next drink, counted from the last one queued, and
+      # checked by the drink control; elsewhere it is one plain knob step.
+      - script.execute: {id: coffee_enqueue, kind: 7, arg: "+1"}
+  - platform: template
+    id: coffee_knob_back
+    name: "Knob back"
+    icon: mdi:rotate-left
+    on_press:
+      # On the drink list this becomes the next drink, counted from the last one queued, and
+      # checked by the drink control; elsewhere it is one plain knob step.
+      - script.execute: {id: coffee_enqueue, kind: 7, arg: "-1"}
