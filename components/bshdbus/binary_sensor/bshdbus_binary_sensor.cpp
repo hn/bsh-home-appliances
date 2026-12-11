@@ -20,7 +20,9 @@ void BSHDBusBinarySensor::handle_message(const std::vector<uint8_t> &message) {
 }
 
 void BSHDBusSubBinarySensor::parse_message(const std::vector<uint8_t> &message) {
-  this->publish_state(this->message_parser_(message));
+  const optional<bool> value = this->message_parser_(message);
+  if (value.has_value())
+    this->publish_state(*value);
 }
 
 }  // namespace esphome::bshdbus

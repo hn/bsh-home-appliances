@@ -10,7 +10,7 @@ from esphome.const import (
 )
 from esphome.types import ConfigType
 
-from .. import CONF_BSHDBUS_ID, BSHDBus, bshdbus_ns
+from .. import CONF_BSHDBUS_ID, BSHDBus, bshdbus_ns, register_listener
 
 BSHDBusTextSensor = bshdbus_ns.class_("BSHDBusTextSensor", cg.Component)
 BSHDBusTextSensorSub = bshdbus_ns.class_("BSHDBusSubTextSensor", text_sensor.TextSensor)
@@ -45,11 +45,13 @@ async def to_code(config: ConfigType) -> None:
         lambda_ = await cg.process_lambda(
             conf[CONF_LAMBDA],
             [(cg.std_vector.template(cg.uint8).operator("ref").operator("const"), "x")],
-            return_type=cg.std_string,
+            return_type=cg.optional.template(cg.std_string),
         )
         cg.add(tsens.set_message_parser(lambda_))
         tsensors.append(tsens)
-    cg.add(var.set_tsensors(tsensors))
+    storage = cg.static_buffer(
+        config[CONF_ID], BSHDBusTextSensorSub.operator("ptr"), len(tsensors)
+    )
+    cg.add(var.set_tsensors(storage, tsensors))
 
-    bshdbus = await cg.get_variable(config[CONF_BSHDBUS_ID])
-    cg.add(bshdbus.register_listener(var))
+    await register_listener(config[CONF_BSHDBUS_ID], var)

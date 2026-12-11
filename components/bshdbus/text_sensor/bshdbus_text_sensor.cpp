@@ -1,6 +1,8 @@
 #include "bshdbus_text_sensor.h"
 #include "esphome/core/log.h"
 
+#include <utility>
+
 namespace esphome::bshdbus {
 
 ESPHOME_LOG_TAG(TAG, "bshdbus.text_sensor");
@@ -20,7 +22,9 @@ void BSHDBusTextSensor::handle_message(const std::vector<uint8_t> &message) {
 }
 
 void BSHDBusSubTextSensor::parse_message(const std::vector<uint8_t> &message) {
-  this->publish_state(this->message_parser_(message));
+  optional<std::string> value = this->message_parser_(message);
+  if (value.has_value())
+    this->publish_state(std::move(*value));
 }
 
 }  // namespace esphome::bshdbus

@@ -61,8 +61,6 @@ const LogString *send_result_to_str(SendResult result) {
 }
 
 #ifdef USE_BSHDBUS_SEND
-/* Shared by all queued frames; a frame of maximum length always fits */
-static constexpr size_t BSHDBUS_TX_BUFFER_SIZE = 256;
 /* Deadlines from open-dbus2, counted from when a frame becomes the head of the queue */
 static constexpr uint32_t BSHDBUS_TX_BUS_BUSY_TIMEOUT = 500;
 static constexpr uint32_t BSHDBUS_TX_HARD_TIMEOUT = 1500;
@@ -83,11 +81,8 @@ void BSHDBus::setup() {
   this->frame_.reserve(BSHDBUS_MAX_CMDFRAME_LENGTH);
   this->message_.reserve(BSHDBUS_MAX_CMDFRAME_LENGTH);
 #ifdef USE_BSHDBUS_SEND
-  if (this->tx_enabled_) {
-    this->tx_buf_ = std::make_unique<uint8_t[]>(BSHDBUS_TX_BUFFER_SIZE);
-    this->tx_queue_.init(this->max_queue_length_);
-    for (uint8_t i = 0; i < this->max_queue_length_; i++)
-      this->tx_queue_.push_back(TxEntry{});
+  if (this->tx_buf_ != nullptr) {
+    this->tx_enabled_ = true;
     const uint32_t bits = 1 + this->parent_->get_data_bits() +
                           (this->parent_->get_parity() == uart::UART_CONFIG_PARITY_NONE ? 0 : 1) +
                           this->parent_->get_stop_bits();
@@ -100,7 +95,7 @@ void BSHDBus::setup() {
 void BSHDBus::dump_config() {
   ESP_LOGCONFIG(TAG, "BSH D-Bus:");
 #ifdef USE_BSHDBUS_SEND
-  if (this->tx_enabled_) {
+  if (this->tx_buf_ != nullptr) {
     ESP_LOGCONFIG(TAG,
                   "  Sending: %s\n"
                   "  Max queue length: %u",
@@ -113,7 +108,7 @@ void BSHDBus::dump_config() {
     return;
   }
 #endif
-  ESP_LOGCONFIG(TAG, "  Sending: disabled (no tx_pin)");
+  ESP_LOGCONFIG(TAG, "  Sending: %s", LOG_STR_ARG(send_result_to_str(SendResult::SEND_RESULT_NOT_ENABLED)));
 }
 
 void BSHDBus::loop() {
@@ -304,11 +299,12 @@ void BSHDBus::parse_rx_(bool flush) {
     this->message_.assign(this->frame_.begin() + 1 + 1 + 2, this->frame_.end() - 2);
 
     ESP_LOGV(TAG, "Valid frame dest 0x%02x cmd 0x%04x: 0x%s", dest, command, format_hex_to(hex_buf, this->message_));
+    bool echo = false;
 #ifdef USE_BSHDBUS_SEND
-    this->on_tx_frame_();
+    echo = this->on_tx_frame_();
 #endif
-    this->frame_callbacks_.call(this->frame_, dest, command, this->message_);
-    this->dispatch_message_(dest, command, this->message_);
+    this->frame_callbacks_.call(this->frame_, dest, command, this->message_, echo);
+    this->dispatch_message_(dest, command, this->message_, echo);
   }
 
   log_skipped();
@@ -327,7 +323,8 @@ SendResult BSHDBus::send(uint8_t dest, uint16_t command, const uint8_t *data, si
 #ifdef USE_BSHDBUS_SEND
   return this->enqueue_(dest, command, data, len, false, TxEntry{callback, nullptr, nullptr, 0, max_retries, 0, 0});
 #else
-  ESP_LOGW(TAG, "Not sending frame dest 0x%02x cmd 0x%04x: no tx_pin configured", dest, command);
+  ESP_LOGW(TAG, "Not sending frame dest 0x%02x cmd 0x%04x: %s", dest, command,
+           LOG_STR_ARG(send_result_to_str(SendResult::SEND_RESULT_NOT_ENABLED)));
   return SendResult::SEND_RESULT_NOT_ENABLED;
 #endif
 }
@@ -339,7 +336,8 @@ SendResult BSHDBus::send_from_action(uint8_t dest, uint16_t command, const uint8
   return this->enqueue_(dest, command, data, len, true,
                         TxEntry{nullptr, notify, context, 0, max_retries, slot, generation});
 #else
-  ESP_LOGW(TAG, "Not sending frame dest 0x%02x cmd 0x%04x: no tx_pin configured", dest, command);
+  ESP_LOGW(TAG, "Not sending frame dest 0x%02x cmd 0x%04x: %s", dest, command,
+           LOG_STR_ARG(send_result_to_str(SendResult::SEND_RESULT_NOT_ENABLED)));
   return SendResult::SEND_RESULT_NOT_ENABLED;
 #endif
 }
@@ -368,7 +366,7 @@ SendResult BSHDBus::enqueue_(uint8_t dest, uint16_t command, const uint8_t *data
     return SendResult::SEND_RESULT_QUEUE_FULL;
   }
 
-  uint8_t *frame = this->tx_buf_.get() + this->tx_buf_used_;
+  uint8_t *frame = this->tx_buf_ + this->tx_buf_used_;
   frame[0] = static_cast<uint8_t>(len + 2);
   frame[1] = dest;
   put_be16(frame + 2, command);
@@ -396,9 +394,9 @@ SendResult BSHDBus::enqueue_(uint8_t dest, uint16_t command, const uint8_t *data
 }
 
 bool BSHDBus::sending_allowed_(bool log) {
-  if (!this->tx_enabled_) {
+  if (this->tx_buf_ == nullptr) {
     if (log) {
-      ESP_LOGW(TAG, "Not sending: no tx_pin configured for this bus");
+      ESP_LOGW(TAG, "Not sending: %s", LOG_STR_ARG(send_result_to_str(SendResult::SEND_RESULT_NOT_ENABLED)));
     }
     return false;
   }
@@ -413,7 +411,7 @@ bool BSHDBus::sending_allowed_(bool log) {
     return false;
   }
 #endif
-  if (this->tx_buf_ == nullptr) {
+  if (!this->tx_enabled_) {
     if (log) {
       ESP_LOGW(TAG, "Not sending: bus is not set up yet");
     }
@@ -449,7 +447,7 @@ void BSHDBus::process_tx_(uint32_t now, bool received) {
 }
 
 void BSHDBus::start_attempt_(uint32_t now) {
-  const uint8_t *frame = this->tx_buf_.get();
+  const uint8_t *frame = this->tx_buf_;
   const uint8_t frame_len = this->tx_head_entry_().frame_len;
   const bool broadcast = (frame[1] & 0xF0) == 0;
 
@@ -470,22 +468,24 @@ void BSHDBus::start_attempt_(uint32_t now) {
   this->tx_state_ = TxState::TX_STATE_WAIT_ECHO;
 }
 
-void BSHDBus::on_tx_frame_() {
+/* Returns true if the frame is the echo of the frame being sent */
+bool BSHDBus::on_tx_frame_() {
   if (this->tx_state_ != TxState::TX_STATE_WAIT_ECHO)
-    return;
-  const uint8_t *frame = this->tx_buf_.get();
+    return false;
+  const uint8_t *frame = this->tx_buf_;
   const uint8_t frame_len = this->tx_head_entry_().frame_len;
   if ((this->frame_.size() != frame_len) || (std::memcmp(this->frame_.data(), frame, frame_len) != 0)) {
     this->on_tx_collision_(LOG_STR("other frame"));
-    return;
+    return false;
   }
   if ((frame[1] & 0xF0) == 0) {
     ESP_LOGV(TAG, "Echo of broadcast matches");
     this->finish_tx_(SendResult::SEND_RESULT_OK);
-    return;
+    return true;
   }
   ESP_LOGV(TAG, "Echo matches, waiting for ACK");
   this->tx_state_ = TxState::TX_STATE_WAIT_ACK;
+  return true;
 }
 
 void BSHDBus::on_tx_ack_(bool valid) {
@@ -543,7 +543,7 @@ void BSHDBus::finish_tx_(SendResult result) {
 
   /* Take the head off the queue before notifying, so the callback may send again right away */
   this->tx_buf_used_ -= frame_len;
-  std::memmove(this->tx_buf_.get(), this->tx_buf_.get() + frame_len, this->tx_buf_used_);
+  std::memmove(this->tx_buf_, this->tx_buf_ + frame_len, this->tx_buf_used_);
   this->tx_head_ = (this->tx_head_ + 1) % this->max_queue_length_;
   this->tx_count_--;
   this->tx_collisions_ = 0;
@@ -565,13 +565,15 @@ void BSHDBus::finish_tx_(SendResult result) {
 }
 #endif
 
-void BSHDBus::dispatch_message_(uint8_t dest, uint16_t command, const std::vector<uint8_t> &message) {
+void BSHDBus::dispatch_message_(uint8_t dest, uint16_t command, const std::vector<uint8_t> &message, bool echo) {
+#ifdef BSHDBUS_MAX_LISTENERS
   for (auto *listener : this->listeners_)
-    listener->on_message(dest, command, message);
+    listener->on_message(dest, command, message, echo);
+#endif
 }
 
-void BSHDBusListener::on_message(uint8_t dest, uint16_t command, const std::vector<uint8_t> &message) {
-  if ((this->command_ != command) || (this->dest_ != dest))
+void BSHDBusListener::on_message(uint8_t dest, uint16_t command, const std::vector<uint8_t> &message, bool echo) {
+  if ((this->command_ != command) || (this->dest_ != dest) || (echo && this->skip_echo_))
     return;
   this->handle_message(message);
 }

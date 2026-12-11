@@ -3,7 +3,8 @@
 The `bshdbus` component connects ESPHome to the internal D-Bus-2 of B/S/H/ home appliances
 (Bosch, Siemens, Neff, Gaggenau, Constructa and others): washing machines, dryers, dishwashers,
 cooker hoods and more. It reads the frames the appliance nodes exchange and turns them into
-sensors, binary sensors and text sensors. Optionally, it can also send frames to the appliance.
+sensors, binary sensors, text sensors and events. Optionally, it can also send frames to the
+appliance.
 
 The protocol, the hardware and the known commands of many appliances are described in the
 [bsh-home-appliances](https://github.com/hn/bsh-home-appliances) project. Ready-made
@@ -26,6 +27,7 @@ configurations contributed by users are in [contrib/](https://github.com/hn/bsh-
 - [Sensor](#sensor)
 - [Binary sensor](#binary-sensor)
 - [Text sensor](#text-sensor)
+- [Event](#event)
 - [Decoding values: lambdas and filters](#decoding-values-lambdas-and-filters)
 - [Sending](#sending)
   - [`bshdbus.send` action](#bshdbussend-action)
@@ -91,8 +93,9 @@ talk to each other over the D-Bus by sending short messages, called frames. Each
 | data | the values, zero or more bytes; in sensor lambdas they are in `x` | `00 FF 01` |
 
 The component checks every frame and passes only valid ones on, so a sensor never gets a value
-from a damaged frame. Frames with the same `dest` and `command` always have the same length and
-format. The project documentation writes the example above as `14.10-05 00 ff 01`.
+from a damaged frame. Frames with the same `dest` and `command` usually have the same length and
+format, but not always, see [Picking the raw value](#picking-the-raw-value). The project
+documentation writes the example above as `14.10-05 00 ff 01`.
 
 > [!NOTE]
 > The D-Bus only works with exact timing information about the received bytes, which ESPHome does
@@ -158,14 +161,16 @@ bshdbus:
 - **uart_id** (*Optional*, [ID](https://esphome.io/guides/configuration-types#id)): The UART bus
   the adapter is connected to. Only needed if there is more than one UART.
 - **on_frame** (*Optional*, [Automation](https://esphome.io/automations/)): Actions to run for
-  every valid frame, see [`on_frame` trigger](#on_frame-trigger).
+  every valid frame, or only for some, see [`on_frame` trigger](#on_frame-trigger).
 - **max_queue_length** (*Optional*, int): Number of frames that can wait to be sent at the same
-  time, `1` to `16`. Defaults to `4`. Only used with a `tx_pin`.
+  time, `1` to `16`. Defaults to `4`. Needs a configuration that can
+  [send](#configuration-for-sending), otherwise it is a validation error.
 - **node_id** (*Optional*, int): The address of this device on the bus, `0x1` to `0xF`. Only
   needed to send frames to `dest` `0x00` to `0x0F` (broadcasts to all nodes). Pick an address that
   no node of your appliance uses, e.g. `0xC`. This does not make the component a full node on
   the bus: it does not confirm (ACK) or answer frames sent to this address, it only uses it for its
-  own broadcasts.
+  own broadcasts. Needs a configuration that can [send](#configuration-for-sending), otherwise it is
+  a validation error.
 
 ## `on_frame` trigger
 
@@ -184,11 +189,50 @@ Variables available in the actions:
 - **dest** (`uint8_t`): The receiver of the frame.
 - **command** (`uint16_t`): The command.
 - **message** (`const std::vector<uint8_t> &`): The data bytes, like `x` in sensor lambdas.
+- **echo** (`bool`): `true` if the frame is the echo of a frame this device is sending, i.e. it
+  read back its own frame from the bus. Every attempt of a frame counts, also retries. An echo that
+  only arrives after the component gave up waiting for it counts as a foreign frame.
 - **x** (`const std::vector<uint8_t> &`): The raw frame including its protocol bytes; rarely needed.
 
 `on_frame` is meant for logging and for things like an activity LED. To publish a value or react
-to a specific frame, use a [sensor](#sensor), [binary sensor](#binary-sensor) or
-[text sensor](#text-sensor) instead of filtering `dest` and `command` in `on_frame`.
+to a specific frame, use a [sensor](#sensor), [binary sensor](#binary-sensor),
+[text sensor](#text-sensor) or [event](#event) instead of filtering `dest` and `command` in
+`on_frame`.
+
+A `bshdbus.send` action in `on_frame` must not wait for its result: set `wait_for_sent: false`,
+or run a script that sends. Otherwise it is a validation error, because every frame that starts
+the automation would keep a copy of its data until the frame is sent.
+
+### Running only for some frames
+
+Each `on_frame` entry can be limited to some frames. Then the actions go under `then:`:
+
+- **dest** (*Optional*, int): Only frames to this `dest`.
+- **command** (*Optional*, int): Only frames with this `command`.
+- **echo** (*Optional*, boolean): `true`: only the echoes of the frames this device sends.
+  `false`: only frames of the appliance. Leave it out for both.
+
+An entry runs only for frames that match all the keys it sets. Several entries are allowed; all
+matching ones run, in the order of the configuration:
+
+```yaml
+bshdbus:
+  on_frame:
+    - echo: false
+      then:
+        - logger.log:
+            format: "Received frame dest 0x%02x cmd 0x%04x: 0x%s"
+            args: [dest, command, format_hex(message).c_str()]
+    - dest: 0x15
+      command: 0x1100
+      then:
+        - logger.log:
+            format: "Frame 15.11-00 received with payload 0x%s"
+            args: [format_hex(message).c_str()]
+```
+
+The short form without `then:` (a plain list of actions, as in the examples above) cannot be mixed
+with such entries in one `on_frame`. Write all entries with `then:` in that case.
 
 ### Example: activity LED
 
@@ -232,13 +276,11 @@ user interface panel):
 ```yaml
 bshdbus:
   on_frame:
-    - if:
-        condition:
-          lambda: return dest == 0x26;
-        then:
-          - logger.log:
-              format: "Received frame dest 0x%02x cmd 0x%04x: 0x%s"
-              args: [dest, command, format_hex(message).c_str()]
+    - dest: 0x26
+      then:
+        - logger.log:
+            format: "Received frame dest 0x%02x cmd 0x%04x: 0x%s"
+            args: [dest, command, format_hex(message).c_str()]
 ```
 
 Once your sensors are complete, remove the log action or reduce it, so the log stays readable.
@@ -272,12 +314,13 @@ sensor:
   listen on. Only needed if there is more than one `bshdbus`.
 - **sensors** (**Required**, list): One or more sensors fed from this frame. Each sensor takes:
   - **lambda** (**Required**, [lambda](https://esphome.io/automations/templates#config-lambda)):
-    Returns the raw value as `float`. The data bytes are in `x` (`const std::vector<uint8_t> &`),
-    `x[0]` is the first byte after the command.
+    Returns the raw value as `float`, `NAN` for an unknown value, or `{}` to publish nothing for
+    this frame. The data bytes are in `x` (`const std::vector<uint8_t> &`), `x[0]` is the first
+    byte after the command.
   - All other options from [Sensor](https://esphome.io/components/sensor/), including `filters`.
 
-Every received frame publishes a value, also if it did not change. See
-[Decoding values](#decoding-values-lambdas-and-filters) for `delta`, `throttle` and `timeout`.
+Every received frame publishes a value, also if it did not change, unless the lambda returns `{}`.
+See [Decoding values](#decoding-values-lambdas-and-filters) for `delta`, `throttle` and `timeout`.
 
 ## Binary sensor
 
@@ -304,30 +347,13 @@ binary_sensor:
 - **binary_sensors** (**Required**, list): One or more binary sensors fed from this frame. Each
   takes:
   - **lambda** (**Required**, [lambda](https://esphome.io/automations/templates#config-lambda)):
-    Returns the state as `bool`. The data bytes are in `x`.
+    Returns the state as `bool`, or `{}` to publish nothing for this frame. The data bytes are in
+    `x`.
   - All other options from [Binary Sensor](https://esphome.io/components/binary_sensor/),
     including `filters`.
 
-### Example: button press (momentary)
-
-Some frames report an event rather than a state, e.g. "start button pressed on the user interface
-panel" (`15.11-00 01`). A `delayed_off` filter turns the binary sensor off again shortly after the
-frame, so every new press triggers `on_press` again:
-
-```yaml
-binary_sensor:
-  - platform: bshdbus
-    dest: 0x15
-    command: 0x1100
-    binary_sensors:
-      - name: Start button
-        lambda: return x[0] == 0x01;
-        filters:
-          - delayed_off: 500ms
-```
-
-For an [event entity](https://esphome.io/components/event/) in Home Assistant, add
-`on_press: event.trigger` to this binary sensor.
+A frame that reports a moment rather than a state, e.g. a key press on the user interface panel,
+is an [event](#event), not a binary sensor.
 
 ## Text sensor
 
@@ -357,12 +383,73 @@ text_sensor:
   listen on. Only needed if there is more than one `bshdbus`.
 - **text_sensors** (**Required**, list): One or more text sensors fed from this frame. Each takes:
   - **lambda** (**Required**, [lambda](https://esphome.io/automations/templates#config-lambda)):
-    Returns the text as `std::string`. The data bytes are in `x`.
+    Returns the text as `std::string`, or `{}` to publish nothing for this frame. The data bytes
+    are in `x`.
   - All other options from [Text Sensor](https://esphome.io/components/text_sensor/),
     including `filters`.
 
 A value missing from the `map` passes through unchanged, so an unknown program shows up as its
 number. That makes new values easy to spot.
+
+## Event
+
+Triggers an [event](https://esphome.io/components/event/) in Home Assistant for a frame that
+reports a moment rather than a state, e.g. "start button pressed on the user interface panel"
+(`15.11-00 01`).
+
+```yaml
+event:
+  - platform: bshdbus
+    dest: 0x15
+    command: 0x1100
+    name: Start button
+    device_class: button
+    event_types: [single_press]
+```
+
+As a rule of thumb: something that happens and can happen again is an event (a key press, a
+signal). Something that lasts and can be looked at any time is a state and belongs in a sensor
+(door open, program running, an error).
+
+### Configuration variables
+
+- **dest** (**Required**, int): The destination byte of the frame (node and subsystem), e.g. `0x15`.
+- **command** (**Required**, int): The two command bytes as one value, e.g. `0x1100`.
+- **bshdbus_id** (*Optional*, [ID](https://esphome.io/guides/configuration-types#id)): The bus to
+  listen on. Only needed if there is more than one `bshdbus`.
+- **event_types** (**Required**, list of strings): The event types this event can trigger.
+- **lambda** (*Optional*, [lambda](https://esphome.io/automations/templates#config-lambda)):
+  Returns the event type to trigger for this frame, or `{}` for none. The data bytes are in `x`.
+  Without a lambda, every frame triggers the first event type, so only one event type can be
+  given.
+- All other options from [Event](https://esphome.io/components/event/).
+
+With a lambda, the event only triggers for the frames it picks, here only for data `01`. The
+lambda must return a fixed name in quotes, e.g. `return "single_press";`. It must not return
+a text it builds itself (`c_str()` of a local `std::string`): that text is gone when the lambda
+returns. A name that is not in `event_types` triggers nothing and logs an error.
+
+```yaml
+event:
+  - platform: bshdbus
+    dest: 0x15
+    command: 0x1100
+    name: Start button
+    device_class: button
+    event_types: [single_press]
+    lambda: |-
+      if (x.size() < 1 || x[0] != 0x01) return {};
+      return "single_press";
+```
+
+Every matching frame triggers an event, also if it repeats. There is no comparison with the
+previous frame. The echoes of frames this device sends itself (see [Sending](#sending)) never
+trigger an event.
+
+For `device_class: button`, use the standard event types of Home Assistant where they fit, e.g.
+`single_press` for a key press that the appliance reports once, or `press_start` and `press_end`
+for pressing and releasing. Generic button automations in Home Assistant build on them. Other
+names are allowed too. Home Assistant shows the event type as it is, without translating it.
 
 ## Decoding values: lambdas and filters
 
@@ -386,13 +473,28 @@ configuration dump.
 | a bit is **cleared** | `return !(x[0] & 0x60);` |
 | byte equals a value | `return x[0] == 0x25;` |
 | number as text (text sensor) | `return std::to_string(x[2]);` |
+| frame without the value: publish nothing | `return {};` |
+| value is unknown (sensor) | `return NAN;` |
 
 `encode_uint16()` is an ESPHome helper and available in every lambda.
 
+`return {};` and `NAN` are different: `{}` publishes nothing and the sensor keeps its last value,
+`NAN` publishes "unknown".
+
+> [!IMPORTANT]
+> Frames with the same `dest` and `command` do not always have the same length. Reading past the
+> end of `x` returns garbage or crashes the device. Check the length before you read:
+>
+> ```yaml
+> lambda: |-
+>   if (x.size() < 3) return {};
+>   return encode_uint16(x[1], x[2]);
+> ```
+
 > [!NOTE]
-> All frames with the same `dest` and `command` have the same length, so `x[n]` is safe once you
-> know the frame. Reading past the end of `x` returns garbage or crashes the device. If you are not
-> sure about the length yet, look at the `on_frame` log first.
+> Older versions of the component published `0`, `false` or an empty text for `return {};`. A
+> text sensor lambda that returns text from a pointer and a length with braces, e.g.
+> `return {ptr, len};`, no longer compiles: write `return std::string(ptr, len);`.
 
 ### Turning raw values into real values
 
@@ -478,8 +580,9 @@ lambda: |-
 lambda: return x[0] == 0x00;
 ```
 
-**Globals that store the last state** and are republished at boot or from an `interval`. A
-`bshdbus` sensor keeps its state until the next frame; for an appliance that goes silent, use a
+**Globals that store the last state** and are republished at boot or from an `interval`, or that
+are returned for frames without the value. A `bshdbus` sensor keeps its state until the next frame,
+and `return {};` skips a frame without the value; for an appliance that goes silent, use a
 `timeout` filter. After a reboot of the ESP, the value comes back with the next frame of the
 appliance.
 
@@ -547,11 +650,14 @@ bshdbus:
 - **`node_id` for broadcasts** (`dest` `0x00` to `0x0F`). Without it, such a frame is a validation
   error, or `SEND_RESULT_REJECTED` if `dest` comes from a lambda.
 
-The configuration dump shows the state, e.g. `Sending: enabled`,
-`Sending: disabled (no tx_pin)` or `Sending: disabled (uart rx_full_threshold must be 1)`.
+`node_id`, `max_queue_length` and `echo: true` in `on_frame` only make sense if the device can
+send. Without `tx_pin`, or on ESP32 without `rx_full_threshold: 1`, they are a validation error.
 
-With a `tx_pin`, sending needs about 300 bytes of RAM and 2 to 3 KB of flash, plus about 60 to
-120 bytes per `bshdbus.send` action. Without `tx_pin`, none of this is used.
+The configuration dump shows the state: `Sending: enabled`, or
+`Sending: not enabled (no tx_pin, or uart rx_full_threshold is not 1 on ESP32)`.
+
+If the device can send, sending needs about 300 bytes of RAM and 2 to 3 KB of flash, plus about
+60 to 120 bytes per `bshdbus.send` action. Otherwise none of this is used.
 
 ### How to send
 
@@ -639,7 +745,7 @@ button:
 - **max_retries** (*Optional*, int): How often to repeat the frame if the receiver does not
   confirm it, `0` to `10`. Defaults to `0`. See the warning under [Retries](#retries).
 - **wait_for_sent** (*Optional*, boolean): Wait for the result before the next action runs.
-  Defaults to `true`.
+  Defaults to `true`. In [`on_frame`](#on_frame-trigger) it must be `false`.
 - **continue_on_error** (*Optional*, boolean): Continue with the next action if sending fails.
   Defaults to `true`.
 - **on_sent** (*Optional*, [Action](https://esphome.io/automations/actions)): Actions to run when
@@ -852,8 +958,8 @@ values the callback needs into `globals:` before calling `send()`.
 
 ## Logging
 
-The component logs with the tags `bshdbus`, `bshdbus.sensor`, `bshdbus.binary_sensor` and
-`bshdbus.text_sensor`. Set the level per tag to see more about one part:
+The component logs with the tags `bshdbus`, `bshdbus.sensor`, `bshdbus.binary_sensor`,
+`bshdbus.text_sensor` and `bshdbus.event`. Set the level per tag to see more about one part:
 
 ```yaml
 logger:
@@ -919,7 +1025,8 @@ More frames were sent at once than `max_queue_length` allows. Use `wait_for_sent
 in sequences, or raise `max_queue_length`.
 
 **My own frames show up in `on_frame` and in the sensors.**
-That is intended: they are on the bus like any other frame.
+That is intended: they are on the bus like any other frame. In `on_frame`, the variable `echo`
+tells them apart, and `echo: false` on an entry leaves them out. Events ignore them.
 
 ## See also
 

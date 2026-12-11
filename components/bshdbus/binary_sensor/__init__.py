@@ -10,7 +10,7 @@ from esphome.const import (
 )
 from esphome.types import ConfigType
 
-from .. import CONF_BSHDBUS_ID, BSHDBus, bshdbus_ns
+from .. import CONF_BSHDBUS_ID, BSHDBus, bshdbus_ns, register_listener
 
 BSHDBusBinarySensor = bshdbus_ns.class_("BSHDBusBinarySensor", cg.Component)
 BSHDBusBinarySensorSub = bshdbus_ns.class_(
@@ -47,11 +47,13 @@ async def to_code(config: ConfigType) -> None:
         lambda_ = await cg.process_lambda(
             conf[CONF_LAMBDA],
             [(cg.std_vector.template(cg.uint8).operator("ref").operator("const"), "x")],
-            return_type=cg.bool_,
+            return_type=cg.optional.template(cg.bool_),
         )
         cg.add(bsens.set_message_parser(lambda_))
         bsensors.append(bsens)
-    cg.add(var.set_bsensors(bsensors))
+    storage = cg.static_buffer(
+        config[CONF_ID], BSHDBusBinarySensorSub.operator("ptr"), len(bsensors)
+    )
+    cg.add(var.set_bsensors(storage, bsensors))
 
-    bshdbus = await cg.get_variable(config[CONF_BSHDBUS_ID])
-    cg.add(bshdbus.register_listener(var))
+    await register_listener(config[CONF_BSHDBUS_ID], var)

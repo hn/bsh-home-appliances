@@ -211,9 +211,9 @@ Some further considerations suggest that the first and second message byte have 
 LL DS M1 M2 MM MM MM RR RR  =>  LL DS.CC-CC MM MM MM RR RR
 ```
 
-All frames with identical DS-M1-M2 bytes have the same length.
+Frames with identical DS-M1-M2 bytes usually have the same length, but not always.
 M1-M2 is therefore relabeled CC-CC (command),
-which then also determines the length and format of the following message bytes.
+which then also determines the format of the following message bytes, and usually their length.
 The notation DS.CC-CC is introduced here as a distinct declaration for a command frame.
 
 For the DS.CC-CC tuples, there is only a very small, overarching defined set of commands ([subsystem S=0](#subsystem-s0)).

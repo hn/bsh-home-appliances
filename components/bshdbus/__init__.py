@@ -1,5 +1,6 @@
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from functools import cache
 
 from esphome import automation
 import esphome.codegen as cg
@@ -35,10 +36,13 @@ SendAction = bshdbus_ns.class_(
     "SendAction", automation.Action, cg.Parented.template(BSHDBus)
 )
 SendResult = bshdbus_ns.enum("SendResult", is_class=True)
+TxEntry = bshdbus_ns.struct("TxEntry")
 
 CONF_BSHDBUS_ID = "bshdbus_id"
 CONF_CONTINUE_ON_ERROR = "continue_on_error"
+CONF_ECHO = "echo"
 CONF_MAX_QUEUE_LENGTH = "max_queue_length"
+DEFAULT_MAX_QUEUE_LENGTH = 4
 CONF_MAX_RETRIES = "max_retries"
 CONF_NODE_ID = "node_id"
 CONF_ON_FRAME = "on_frame"
@@ -52,7 +56,7 @@ MAX_DATA_LENGTH = 249
 
 @dataclass
 class BSHDBusData:
-    # IDs of the hubs whose uart has a tx_pin, so they can send
+    # IDs of the hubs that can send (see _send_blocker)
     tx_hubs: set[str] = field(default_factory=set)
     # max_queue_length per hub, for the slots of its send actions
     queue_lengths: dict[str, int] = field(default_factory=dict)
@@ -69,9 +73,15 @@ CONFIG_SCHEMA = cv.All(
     uart.UART_DEVICE_SCHEMA.extend(
         {
             cv.GenerateID(): cv.declare_id(BSHDBus),
-            cv.Optional(CONF_MAX_QUEUE_LENGTH, default=4): cv.int_range(1, 16),
+            cv.Optional(CONF_MAX_QUEUE_LENGTH): cv.int_range(1, 16),
             cv.Optional(CONF_NODE_ID): cv.hex_int_range(1, 0xF),
-            cv.Optional(CONF_ON_FRAME): automation.validate_automation({}),
+            cv.Optional(CONF_ON_FRAME): automation.validate_automation(
+                {
+                    cv.Optional(CONF_DEST): cv.hex_uint8_t,
+                    cv.Optional(CONF_COMMAND): cv.hex_uint16_t,
+                    cv.Optional(CONF_ECHO): cv.boolean,
+                }
+            ),
         }
     ),
 )
@@ -101,23 +111,36 @@ def _enclosing_action(action_path: list) -> str | None:
     return None
 
 
+def _send_blocker(uart_id: ID, uart_config: ConfigType) -> str | None:
+    """Why a hub on this uart cannot send, None if it can."""
+    if CONF_TX_PIN not in uart_config:
+        return f"a tx_pin on uart '{uart_id}'"
+    if CORE.is_esp32 and uart_config.get(uart.CONF_RX_FULL_THRESHOLD) != 1:
+        return (
+            f"'{uart.CONF_RX_FULL_THRESHOLD}: 1' on uart '{uart_id}' on ESP32, otherwise "
+            "received bytes arrive too late to see that the bus is busy"
+        )
+    return None
+
+
 def _final_validate(config: ConfigType) -> ConfigType:
     hub_id = config[CONF_ID]
     uart_config = fv.get_declaring_config(config[CONF_UART_ID])
     actions = list(_send_actions(hub_id))
-    if actions:
-        _, location, _ = actions[0]
-        if CONF_TX_PIN not in uart_config:
-            raise cv.Invalid(
-                f"{SEND_ACTION} needs a tx_pin on uart '{config[CONF_UART_ID]}' "
-                f"(used at {location})"
-            )
-        if CORE.is_esp32 and uart_config.get(uart.CONF_RX_FULL_THRESHOLD) != 1:
-            raise cv.Invalid(
-                f"{SEND_ACTION} on ESP32 needs '{uart.CONF_RX_FULL_THRESHOLD}: 1' on uart "
-                f"'{config[CONF_UART_ID]}', otherwise received bytes arrive too late "
-                f"to see that the bus is busy (used at {location})"
-            )
+    if blocker := _send_blocker(config[CONF_UART_ID], uart_config):
+        # This node never sends: these options would do nothing
+        for key in (CONF_NODE_ID, CONF_MAX_QUEUE_LENGTH):
+            if key in config:
+                raise cv.Invalid(f"'{key}' needs {blocker}", path=[key])
+        for i, conf in enumerate(config.get(CONF_ON_FRAME, [])):
+            if conf.get(CONF_ECHO):
+                raise cv.Invalid(
+                    f"'{CONF_ECHO}: true' never matches without sending, which needs {blocker}",
+                    path=[CONF_ON_FRAME, i, CONF_ECHO],
+                )
+        if actions:
+            _, location, _ = actions[0]
+            raise cv.Invalid(f"{SEND_ACTION} needs {blocker} (used at {location})")
     for action, location, path in actions:
         # Ending a run inside a branch never reaches the owner of the branch, the automation would stay running
         if not action[CONF_CONTINUE_ON_ERROR] and (owner := _enclosing_action(path)):
@@ -126,6 +149,16 @@ def _final_validate(config: ConfigType) -> ConfigType:
                 f"actions of a script or automation, not inside '{owner}' (used at {location}). "
                 f"Put the actions that need the frame to be sent into '{CONF_ON_SENT}' instead."
             )
+        # The run keeps x and message until the frame is sent: a heap copy for every frame
+        if (
+            action[CONF_WAIT_FOR_SENT]
+            and path[:1] == [DOMAIN]
+            and CONF_ON_FRAME in path
+        ):
+            raise cv.Invalid(
+                f"A {SEND_ACTION} in '{CONF_ON_FRAME}' must not wait: set "
+                f"'{CONF_WAIT_FOR_SENT}: false', or run a script that sends (used at {location})"
+            )
     if CONF_NODE_ID not in config:
         for action, location, _ in actions:
             if isinstance(dest := action[CONF_DEST], int) and dest <= 0x0F:
@@ -133,9 +166,11 @@ def _final_validate(config: ConfigType) -> ConfigType:
                     f"Sending a broadcast to dest 0x{dest:02X} needs '{CONF_NODE_ID}' "
                     f"on bshdbus '{hub_id}' (used at {location})"
                 )
-    if CONF_TX_PIN in uart_config:
+    if blocker is None:
         _get_data().tx_hubs.add(str(hub_id))
-    _get_data().queue_lengths[str(hub_id)] = config[CONF_MAX_QUEUE_LENGTH]
+    _get_data().queue_lengths[str(hub_id)] = config.get(
+        CONF_MAX_QUEUE_LENGTH, DEFAULT_MAX_QUEUE_LENGTH
+    )
     # Only one call per hub: each call claims the uart pins for this hub
     return uart.final_validate_device_schema(
         DOMAIN, require_rx=True, require_tx=bool(actions)
@@ -145,12 +180,42 @@ def _final_validate(config: ConfigType) -> ConfigType:
 FINAL_VALIDATE_SCHEMA = _final_validate
 
 
+@cache
+def _listener_slot_counter() -> Callable[..., None]:
+    # Not at import: on an ESPHome older than the minimum version, the import must
+    # still succeed so that the hub schema can report the version
+    return cg.slot_counter("BSHDBUS_MAX_LISTENERS")
+
+
+async def register_listener(hub_id: ID, listener: cg.MockObj) -> None:
+    """Register a sensor or event; the hub's listener array is sized at compile time."""
+    hub = await cg.get_variable(hub_id)
+    _listener_slot_counter()(str(hub))
+    cg.add(hub.register_listener(listener))
+
+
+def _frame_filter(conf: ConfigType) -> str | None:
+    """The C++ condition an on_frame automation runs under, or None for every frame."""
+    checks = []
+    if (dest := conf.get(CONF_DEST)) is not None:
+        checks.append(f"dest == 0x{dest:02X}")
+    if (command := conf.get(CONF_COMMAND)) is not None:
+        checks.append(f"command == 0x{command:04X}")
+    if (echo := conf.get(CONF_ECHO)) is not None:
+        checks.append("echo" if echo else "!echo")
+    return " && ".join(checks) or None
+
+
 async def to_code(config: ConfigType) -> None:
     var = await uart.new_uart_component(config)
     if str(config[CONF_ID]) in _get_data().tx_hubs:
         cg.add_define("USE_BSHDBUS_SEND")
-        cg.add(var.set_tx_enabled(True))
-        cg.add(var.set_max_queue_length(config[CONF_MAX_QUEUE_LENGTH]))
+        queue_length = config.get(CONF_MAX_QUEUE_LENGTH, DEFAULT_MAX_QUEUE_LENGTH)
+        tx_buf = cg.static_buffer(
+            config[CONF_ID], cg.uint8, "esphome::bshdbus::BSHDBUS_TX_BUFFER_SIZE"
+        )
+        tx_queue = cg.static_buffer(config[CONF_ID], TxEntry, queue_length)
+        cg.add(var.set_tx_storage(tx_buf, tx_queue, queue_length))
         cg.add_optional(var.set_node_id, config.get(CONF_NODE_ID))
     for conf in config.get(CONF_ON_FRAME, []):
         await automation.build_callback_automation(
@@ -167,8 +232,10 @@ async def to_code(config: ConfigType) -> None:
                     cg.std_vector.template(cg.uint8).operator("ref").operator("const"),
                     "message",
                 ),
+                (cg.bool_, "echo"),
             ],
             conf,
+            when=_frame_filter(conf),
         )
 
 
@@ -186,7 +253,9 @@ def _validate_send_action(config: ConfigType) -> ConfigType:
             if key in config:
                 raise cv.Invalid(
                     f"'{key}' needs '{CONF_WAIT_FOR_SENT}: true'. To get the result "
-                    "without waiting, call send() with a callback in a lambda",
+                    "without waiting, call send() in a lambda: its return value tells "
+                    "whether the frame was queued, the callback the result of a queued "
+                    "frame",
                     path=[key],
                 )
     return config

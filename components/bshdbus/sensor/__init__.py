@@ -4,7 +4,7 @@ import esphome.config_validation as cv
 from esphome.const import CONF_COMMAND, CONF_DEST, CONF_ID, CONF_LAMBDA, CONF_SENSORS
 from esphome.types import ConfigType
 
-from .. import CONF_BSHDBUS_ID, BSHDBus, bshdbus_ns
+from .. import CONF_BSHDBUS_ID, BSHDBus, bshdbus_ns, register_listener
 
 BSHDBusSensor = bshdbus_ns.class_("BSHDBusSensor", cg.Component)
 BSHDBusSensorSub = bshdbus_ns.class_("BSHDBusSubSensor", sensor.Sensor)
@@ -39,11 +39,13 @@ async def to_code(config: ConfigType) -> None:
         lambda_ = await cg.process_lambda(
             conf[CONF_LAMBDA],
             [(cg.std_vector.template(cg.uint8).operator("ref").operator("const"), "x")],
-            return_type=cg.float_,
+            return_type=cg.optional.template(cg.float_),
         )
         cg.add(sens.set_message_parser(lambda_))
         sensors.append(sens)
-    cg.add(var.set_sensors(sensors))
+    storage = cg.static_buffer(
+        config[CONF_ID], BSHDBusSensorSub.operator("ptr"), len(sensors)
+    )
+    cg.add(var.set_sensors(storage, sensors))
 
-    bshdbus = await cg.get_variable(config[CONF_BSHDBUS_ID])
-    cg.add(bshdbus.register_listener(var))
+    await register_listener(config[CONF_BSHDBUS_ID], var)

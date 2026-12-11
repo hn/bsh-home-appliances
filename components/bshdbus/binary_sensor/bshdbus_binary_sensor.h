@@ -1,10 +1,11 @@
 #pragma once
 
 #include "../bshdbus.h"
+#include "esphome/core/helpers.h"
 #include "esphome/components/binary_sensor/binary_sensor.h"
 
 #include <cstdint>
-#include <utility>
+#include <initializer_list>
 #include <vector>
 
 namespace esphome::bshdbus {
@@ -14,10 +15,13 @@ class BSHDBusSubBinarySensor;
 class BSHDBusBinarySensor final : public BSHDBusListener, public Component {
  public:
   void dump_config() override;
-  void set_bsensors(std::vector<BSHDBusSubBinarySensor *> bsensors) { this->bsensors_ = std::move(bsensors); };
+  /// Internal, for code generation: storage is a static array with room for all of them.
+  void set_bsensors(BSHDBusSubBinarySensor **storage, std::initializer_list<BSHDBusSubBinarySensor *> bsensors) {
+    this->bsensors_ = fill_static_list(storage, bsensors);
+  }
 
  protected:
-  std::vector<BSHDBusSubBinarySensor *> bsensors_;
+  ConstVector<BSHDBusSubBinarySensor *> bsensors_;
   void handle_message(const std::vector<uint8_t> &message) override;
 };
 
