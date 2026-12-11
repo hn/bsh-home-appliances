@@ -572,7 +572,7 @@ Sending can trigger things you did not expect, so take it step by step. Test one
 and stay with the appliance, so you can switch it off if something goes wrong.
 
 - Use a template button with one `bshdbus.send` action and an `on_error` that logs the reason. Set
-  the logger to `bshdbus: VERBOSE` to see each step of sending.
+  the logger level to `VERBOSE` to see each step of sending (see [Logging](#logging)).
 - Leave `max_retries` at `0` until you know that repeating the command is harmless, see
   [Retries](#retries).
 
@@ -853,14 +853,8 @@ values the callback needs into `globals:` before calling `send()`.
 ## Logging
 
 The component logs with the tags `bshdbus`, `bshdbus.sensor`, `bshdbus.binary_sensor` and
-`bshdbus.text_sensor`. Set the level per tag to see more about one part:
-
-```yaml
-logger:
-  level: DEBUG
-  logs:
-    bshdbus: VERBOSE
-```
+`bshdbus.text_sensor`. To see every frame and each step of sending, set the
+[logger](https://esphome.io/components/logger/) level to `VERBOSE`.
 
 | Level | Messages |
 |---|---|
@@ -874,8 +868,9 @@ in a row point to a wiring or timing problem.
 ## Troubleshooting and FAQ
 
 **No frames at all.**
-Check the wiring and the level shifter, `rx_pin` and `baud_rate: 9600`. Set `bshdbus: VERBOSE` in
-the logger to see whether valid frames arrive. Many appliances only talk while they are switched on.
+Check the wiring and the level shifter, `rx_pin` and `baud_rate: 9600`. Set the logger level to
+`VERBOSE` (see [Logging](#logging)) to see whether valid frames arrive. Many appliances only
+talk while they are switched on.
 
 **Many "Skipped ... bytes of invalid data" messages.**
 Some are normal, e.g. when two nodes send at the same time. If most frames are skipped, check the
