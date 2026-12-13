@@ -8,6 +8,7 @@
 # Hardware: Bouni BSH-Board v1.1 (ESP32-C6), https://github.com/Bouni/BSH-Board
 #
 # More info:
+# https://github.com/hn/bsh-home-appliances/discussions/163
 # https://github.com/bruestel/bsh-dbus-adapter/blob/main/profiles/te713201rw-24.json
 #
 # (C) 2024-2026 Hajo Noerenberg
@@ -106,10 +107,6 @@ globals:
   - id: coffee_last_inputs_ms
     type: uint32_t
     initial_value: '0'
-  # The counts of the injected knob frames not seen on the bus yet: input frames with them are
-  # ours, not the machine's, and are not copied.
-  - id: coffee_own_counts
-    type: std::vector<uint8_t>
   # Drink control: the drink code shown (0x21.2000 byte 2 on drink selection), the target,
   # and the progress of the current attempt.
   - id: coffee_drink_code
@@ -188,14 +185,7 @@ globals:
   - id: coffee_tx_pending
     type: int
     initial_value: '0'
-  - id: coffee_last_sent
-    type: uint8_t
-    initial_value: '0'
   - id: coffee_settle_from
-    type: uint32_t
-    initial_value: '0'
-  # When the knob frames of an attempt were sent.
-  - id: coffee_injected_ms
     type: uint32_t
     initial_value: '0'
   # 0x21.2000 byte 6: LEDs and display mode (0x80 standby, 0x40 awake); byte 7: service message.
@@ -211,124 +201,96 @@ bshdbus:
   uart_id: dbus_uart
   # on_frame is used only for sending, not for decoding (that is done by the sensors below):
   # the knob frames must go out right after a real input frame of the panel, and the next one
-  # as soon as the display has taken the last, so it has to see every frame.
+  # as soon as the display has taken the last, so it has to see these frames.
   on_frame:
-    - lambda: |-
-        const uint32_t now = millis();
-        // Sends a knob frame: the latest real input frame with the count replaced.
-        auto send_knob = [](uint8_t count) {
-          if (id(coffee_last_inputs).size() != 8)
-            return;
-          uint8_t d[8];
-          std::copy(id(coffee_last_inputs).begin(), id(coffee_last_inputs).end(), d);
-          d[0] = 0;
-          d[1] = count;
-          id(coffee_own_counts).push_back(count);
-          id(coffee_last_sent) = count;
-          id(coffee_seq_sent_ms) = millis();
-          id(coffee_tx_pending)++;
-          const auto queued = id(dbus).send(0x11, 0x1000, d, sizeof(d), 2,
-              [](bshdbus::SendResult result, uint8_t, uint16_t) {
-                if (id(coffee_tx_pending) > 0)
-                  id(coffee_tx_pending)--;
-                if (result != bshdbus::SendResult::SEND_RESULT_OK)
-                  ESP_LOGW("coffee", "Knob frame: %s", LOG_STR_ARG(bshdbus::send_result_to_str(result)));
-              });
-          if (queued != bshdbus::SendResult::SEND_RESULT_OK) {
-            id(coffee_tx_pending)--;
-            id(coffee_own_counts).pop_back();
-            ESP_LOGW("coffee", "Knob frame not queued: %s", LOG_STR_ARG(bshdbus::send_result_to_str(queued)));
-          }
-        };
-        if (id(coffee_seq_phase) >= 2 && now - id(coffee_seq_sent_ms) > 600) {
-          ESP_LOGW("coffee", "Knob sequence: no response to value %d", id(coffee_seq_next));
-          id(coffee_seq_phase) = 0;
-          id(coffee_seq_result) = -1;
-        }
-        if (dest == 0x21 && command == 0x2000 && message.size() >= 3 && message[0] == 0x00)
-          id(coffee_drink_code) = message[2];
-        if (dest == 0x21 && command == 0x2000 && message.size() >= 7) {
-          id(coffee_display_flags) = message[6];
-          if (message.size() >= 8)
-            id(coffee_display_message) = message[7];
-          uint64_t v = 0;
-          for (int i = 0; i < 6; i++)
-            v = (v << 8) | message[i];
-          // The display took the last knob value: send the next one (the panel is silent now).
-          if (id(coffee_seq_phase) >= 2 && v != id(coffee_display_value)) {
-            auto &vals = id(coffee_seq_values);
-            ESP_LOGD("coffee", "Knob value %u taken: drink %u", vals[id(coffee_seq_next) - 1], message[2]);
-            if (id(coffee_seq_next) >= (int) vals.size()) {
-              id(coffee_seq_phase) = 0;
-              id(coffee_seq_result) = 1;
-              ESP_LOGD("coffee", "Knob sequence: complete (%d misses)", id(coffee_seq_tries));
-            } else {
-              send_knob(vals[id(coffee_seq_next)++]);
-              id(coffee_seq_phase) = 3;
-            }
-          }
-          id(coffee_display_value) = v;
-        }
-        if (dest != 0x11 || command != 0x1000 || message.size() != 8)
-          return;
-        // Our own knob frames, in order; coffee_injected_ms becomes the time the last one was seen.
-        auto &own = id(coffee_own_counts);
-        if (!own.empty() && now - id(coffee_injected_ms) > 1000)
-          own.clear();  // not seen on the bus (e.g. a collision)
-        if (!own.empty() && message[0] == 0 && message[1] == own.front()) {
-          own.erase(own.begin());
-          id(coffee_injected_ms) = now;
-          return;
-        }
-        // A resend of our last knob frame (after a missing ACK): never the panel's own count.
-        if (message[0] == 0 && message[1] == id(coffee_last_sent) && now - id(coffee_seq_sent_ms) < 500 &&
-            id(coffee_last_inputs).size() == 8 && message[1] != id(coffee_last_inputs)[1]) {
-          id(coffee_injected_ms) = now;
-          return;
-        }
-        id(coffee_last_inputs) = message;
-        id(coffee_last_inputs_ms) = now;
-        // Knob sequence: the first value goes right after a real input frame. If the display has
-        // not taken it when a real frame arrives after ours went out, it was missed: send it again.
-        // Never queue a copy while one waits: late copies would arrive out of order.
-        // The values only ever go first, second, third (with the panel's own count anywhere in
-        // between), so whatever the mainboard reads, the result is no step or one step.
-        if (id(coffee_seq_phase) == 2 && (id(coffee_tx_pending) > 0 || !own.empty())) {
-          // ours not on the bus yet
-        } else if (id(coffee_seq_phase) == 1 || id(coffee_seq_phase) == 2) {
-          if (id(coffee_seq_phase) == 1) {
-            // A change of the count moves one item, towards where the new value lies as a signed
-            // byte. Out, back, out: count+dir (a step), count-3*dir (a step back), then the panel's
-            // own count when it sends again after its silence (a step out). The path never goes
-            // past the target, so it also works into and at the ends of a list.
-            // The mainboard ignores a change of exactly 2 across 255/0 (1->255, 254->0, 0->254,
-            // 255->1), so no change here is ever 2: the changes are 1, 4 and 3.
-            const int base = static_cast<int8_t>(message[1]);
-            const int dir = id(coffee_seq_dir);
-            if (base - 3 < -128 || base + 3 > 127) {
-              ESP_LOGW("coffee", "Knob sequence: panel count %d too close to the end", base);
+    # Display: what it shows, and whether it took the last knob value.
+    - dest: 0x21
+      command: 0x2000
+      then:
+        - lambda: |-
+            const uint32_t now = millis();
+            if (id(coffee_seq_phase) >= 2 && now - id(coffee_seq_sent_ms) > 600) {
+              ESP_LOGW("coffee", "Knob sequence: no response to value %d", id(coffee_seq_next));
               id(coffee_seq_phase) = 0;
               id(coffee_seq_result) = -1;
-              return;
-            } else {
-              id(coffee_seq_values).clear();
-              id(coffee_seq_values).push_back(static_cast<uint8_t>(base + dir));
-              id(coffee_seq_values).push_back(static_cast<uint8_t>(base - 3 * dir));
             }
-            id(coffee_seq_tries) = 0;
-          } else if (++id(coffee_seq_tries) >= 12) {
-            ESP_LOGW("coffee", "Knob sequence: first value missed %d times", id(coffee_seq_tries));
-            id(coffee_seq_phase) = 0;
-            id(coffee_seq_result) = -1;
-            return;
-          }
-          id(coffee_seq_next) = 1;
-          id(coffee_seq_phase) = 2;
-          send_knob(id(coffee_seq_values)[0]);
-        }
-    - output.turn_on: activity_led
-    - delay: 20ms
-    - output.turn_off: activity_led
+            if (message.size() >= 3 && message[0] == 0x00)
+              id(coffee_drink_code) = message[2];
+            if (message.size() < 7)
+              return;
+            id(coffee_display_flags) = message[6];
+            if (message.size() >= 8)
+              id(coffee_display_message) = message[7];
+            uint64_t v = 0;
+            for (int i = 0; i < 6; i++)
+              v = (v << 8) | message[i];
+            // The display took the last knob value: send the next one (the panel is silent now).
+            if (id(coffee_seq_phase) >= 2 && v != id(coffee_display_value)) {
+              auto &vals = id(coffee_seq_values);
+              ESP_LOGD("coffee", "Knob value %u taken: drink %u", vals[id(coffee_seq_next) - 1], message[2]);
+              if (id(coffee_seq_next) >= (int) vals.size()) {
+                id(coffee_seq_phase) = 0;
+                id(coffee_seq_result) = 1;
+                ESP_LOGD("coffee", "Knob sequence: complete (%d misses)", id(coffee_seq_tries));
+              } else {
+                id(coffee_send_knob).execute(vals[id(coffee_seq_next)++]);
+                id(coffee_seq_phase) = 3;
+              }
+            }
+            id(coffee_display_value) = v;
+    # The control panel's own input frames (not the echoes of the frames sent from here).
+    - dest: 0x11
+      command: 0x1000
+      echo: false
+      then:
+        - lambda: |-
+            if (message.size() != 8)
+              return;
+            id(coffee_last_inputs) = message;
+            id(coffee_last_inputs_ms) = millis();
+            // Knob sequence: the first value goes right after a real input frame. If the display has
+            // not taken it when a real frame arrives after ours went out, it was missed: send it again.
+            // Never queue a copy while one is still being sent: late copies would arrive out of order.
+            // The values only ever go first, second, third (with the panel's own count anywhere in
+            // between), so whatever the mainboard reads, the result is no step or one step.
+            if (id(coffee_seq_phase) == 2 && id(coffee_tx_pending) > 0) {
+              // ours not on the bus yet
+            } else if (id(coffee_seq_phase) == 1 || id(coffee_seq_phase) == 2) {
+              if (id(coffee_seq_phase) == 1) {
+                // A change of the count moves one item, towards where the new value lies as a signed
+                // byte. Out, back, out: count+dir (a step), count-3*dir (a step back), then the panel's
+                // own count when it sends again after its silence (a step out). The path never goes
+                // past the target, so it also works into and at the ends of a list.
+                // The mainboard ignores a change of exactly 2 across 255/0 (1->255, 254->0, 0->254,
+                // 255->1), so no change here is ever 2: the changes are 1, 4 and 3.
+                const int base = static_cast<int8_t>(message[1]);
+                const int dir = id(coffee_seq_dir);
+                if (base - 3 < -128 || base + 3 > 127) {
+                  ESP_LOGW("coffee", "Knob sequence: panel count %d too close to the end", base);
+                  id(coffee_seq_phase) = 0;
+                  id(coffee_seq_result) = -1;
+                  return;
+                } else {
+                  id(coffee_seq_values).clear();
+                  id(coffee_seq_values).push_back(static_cast<uint8_t>(base + dir));
+                  id(coffee_seq_values).push_back(static_cast<uint8_t>(base - 3 * dir));
+                }
+                id(coffee_seq_tries) = 0;
+              } else if (++id(coffee_seq_tries) >= 12) {
+                ESP_LOGW("coffee", "Knob sequence: first value missed %d times", id(coffee_seq_tries));
+                id(coffee_seq_phase) = 0;
+                id(coffee_seq_result) = -1;
+                return;
+              }
+              id(coffee_seq_next) = 1;
+              id(coffee_seq_phase) = 2;
+              id(coffee_send_knob).execute(id(coffee_seq_values)[0]);
+            }
+    # Activity LED
+    - then:
+        - output.turn_on: activity_led
+        - delay: 20ms
+        - output.turn_off: activity_led
 
 sensor:
   - platform: bshdbus
@@ -341,21 +303,19 @@ sensor:
         unit_of_measurement: "%"
         state_class: measurement
         lambda: |-
-          if (x.size() < 1 || x[0] != 0x01) return NAN;
+          if (x.size() < 1 || x[0] != 0x01) return {};
           if (x.size() > 1 && x[1] == 255) return 100;
           return x[1];
         filters:
-          - filter_out: nan
           - delta: 0
       - id: bsh_water_adjustment
         name: Water adjustment (ml)
         unit_of_measurement: "mL"
         state_class: measurement
         lambda: |-
-          if (x.size() < 1 || x[0] != 0x00) return NAN;
+          if (x.size() < 1 || x[0] != 0x00) return {};
           return x[5];
         filters:
-          - filter_out: nan
           - delta: 0
       - id: bsh_descale_after
         name: Descale after
@@ -363,10 +323,9 @@ sensor:
         unit_of_measurement: "cups"
         state_class: measurement
         lambda: |-
-          if (x.size() < 2 || x[0] != 0x0A || x[1] != 0x01) return NAN;
+          if (x.size() < 2 || x[0] != 0x0A || x[1] != 0x01) return {};
           return (((uint32_t) x[2] << 24) | ((uint32_t) x[3] << 16) | (x[4] << 8) | x[5]);
         filters:
-          - filter_out: nan
           - delta: 0
       - id: bsh_clean_after
         name: Clean after
@@ -374,30 +333,27 @@ sensor:
         unit_of_measurement: "cups"
         state_class: measurement
         lambda: |-
-          if (x.size() < 2 || x[0] != 0x0A || x[1] != 0x02) return NAN;
+          if (x.size() < 2 || x[0] != 0x0A || x[1] != 0x02) return {};
           return (((uint32_t) x[2] << 24) | ((uint32_t) x[3] << 16) | (x[4] << 8) | x[5]);
         filters:
-          - filter_out: nan
           - delta: 0
       - id: bsh_coffees_total
         name: No. of coffees
         icon: mdi:coffee
         state_class: total_increasing
         lambda: |-
-          if (x.size() < 2 || x[0] != 0x0A || x[1] != 0x07) return NAN;
+          if (x.size() < 2 || x[0] != 0x0A || x[1] != 0x07) return {};
           return (((uint32_t) x[2] << 24) | ((uint32_t) x[3] << 16) | (x[4] << 8) | x[5]);
         filters:
-          - filter_out: nan
           - delta: 0
       - id: bsh_milk_mixes_total
         name: No. of milk mixes
         icon: mdi:cup
         state_class: total_increasing
         lambda: |-
-          if (x.size() < 2 || x[0] != 0x0A || x[1] != 0x08) return NAN;
+          if (x.size() < 2 || x[0] != 0x0A || x[1] != 0x08) return {};
           return (((uint32_t) x[2] << 24) | ((uint32_t) x[3] << 16) | (x[4] << 8) | x[5]);
         filters:
-          - filter_out: nan
           - delta: 0
       - id: bsh_hot_water_total
         name: Amount of hot water
@@ -405,10 +361,9 @@ sensor:
         device_class: water
         state_class: total_increasing
         lambda: |-
-          if (x.size() < 2 || x[0] != 0x0A || x[1] != 0x09) return NAN;
+          if (x.size() < 2 || x[0] != 0x0A || x[1] != 0x09) return {};
           return (((uint32_t) x[2] << 24) | ((uint32_t) x[3] << 16) | (x[4] << 8) | x[5]);
         filters:
-          - filter_out: nan
           - delta: 0
   - platform: bshdbus
     dest: 0x11
@@ -552,13 +507,10 @@ text_sensor:
         name: Milk rinse step
         icon: mdi:cup-water
         lambda: |-
-          if (x.size() < 1 || x[0] != 0x1C) return std::string();
+          if (x.size() < 1 || x[0] != 0x1C) return {};
           if (x.size() > 1 && x[1] == 255) return std::string("Done");
           return std::to_string(x[2]);
         filters:
-          - lambda: |-
-              if (x.empty()) return {};
-              return x;
           - map:
             - 0 -> Rinsing
             - 1 -> Waiting for start
@@ -573,12 +525,9 @@ text_sensor:
       - id: bsh_drink_type
         name: Drink type
         lambda: |-
-          if (x.size() < 1 || x[0] != 0x00) return std::string();
+          if (x.size() < 1 || x[0] != 0x00) return {};
           return std::to_string(x[2]);
         filters:
-          - lambda: |-
-              if (x.empty()) return {};
-              return x;
           - map:
             - 0 -> 2x Espresso
             - 1 -> 2x Coffee
@@ -600,12 +549,9 @@ text_sensor:
       - id: bsh_coffee_amount
         name: Coffee amount
         lambda: |-
-          if (x.size() < 1 || x[0] != 0x00) return std::string();
+          if (x.size() < 1 || x[0] != 0x00) return {};
           return std::to_string(x[3]);
         filters:
-          - lambda: |-
-              if (x.empty()) return {};
-              return x;
           - map:
             # The double drinks (2x Espresso, 2x Coffee) use 32-36 for 1-5 beans
             - 32 -> 1 bean
@@ -633,12 +579,9 @@ text_sensor:
       - id: bsh_cup_size
         name: Cup size
         lambda: |-
-          if (x.size() < 1 || x[0] != 0x00) return std::string();
+          if (x.size() < 1 || x[0] != 0x00) return {};
           return std::to_string(x[4]);
         filters:
-          - lambda: |-
-              if (x.empty()) return {};
-              return x;
           - map:
             - 1 -> Small
             - 2 -> Medium
@@ -660,12 +603,9 @@ text_sensor:
       - id: bsh_service_message
         name: Service message
         lambda: |-
-          if (x.size() < 1 || x[0] != 0x00) return std::string();
+          if (x.size() < 1 || x[0] != 0x00) return {};
           return std::to_string(x[7]);
         filters:
-          - lambda: |-
-              if (x.empty()) return {};
-              return x;
           - map:
             - 0 -> None
             - 1 -> Replace brewing unit, close door
@@ -688,12 +628,9 @@ text_sensor:
         name: Water filter
         icon: mdi:filter
         lambda: |-
-          if (x.size() < 2 || x[0] != 0x0A || x[1] != 0x03) return std::string();
+          if (x.size() < 2 || x[0] != 0x0A || x[1] != 0x03) return {};
           return std::to_string((((uint32_t) x[2] << 24) | ((uint32_t) x[3] << 16) | (x[4] << 8) | x[5]));
         filters:
-          - lambda: |-
-              if (x.empty()) return {};
-              return x;
           - map:
             - 4294967295 -> No filter
           - lambda: |-
@@ -733,6 +670,34 @@ text_sensor:
               return x;
 
 script:
+  # Sends a knob frame: the latest real input frame with the count replaced, no button.
+  - id: coffee_send_knob
+    mode: queued
+    max_runs: 4
+    parameters:
+      count: int
+    then:
+      - lambda: |-
+          if (id(coffee_last_inputs).size() != 8)
+            return;
+          uint8_t d[8];
+          std::copy(id(coffee_last_inputs).begin(), id(coffee_last_inputs).end(), d);
+          d[0] = 0;
+          d[1] = static_cast<uint8_t>(count);
+          id(coffee_seq_sent_ms) = millis();
+          id(coffee_tx_pending)++;
+          const auto queued = id(dbus).send(0x11, 0x1000, d, sizeof(d), 2,
+              [](bshdbus::SendResult result, uint8_t, uint16_t) {
+                if (id(coffee_tx_pending) > 0)
+                  id(coffee_tx_pending)--;
+                if (result != bshdbus::SendResult::SEND_RESULT_OK)
+                  ESP_LOGW("coffee", "Knob frame: %s", LOG_STR_ARG(bshdbus::send_result_to_str(result)));
+              });
+          if (queued != bshdbus::SendResult::SEND_RESULT_OK) {
+            id(coffee_tx_pending)--;
+            ESP_LOGW("coffee", "Knob frame not queued: %s", LOG_STR_ARG(bshdbus::send_result_to_str(queued)));
+          }
+
   # Injects one input frame 0x11.1000: a copy of the latest real one, with the given button bits
   # in byte 0. The knob counter (byte 1) can be moved by `knob` steps, but see the note at the end. Bytes 2-7 (flow meter, pump,
   # analog value) stay as the machine sent them. Never retried: a lost ACK may still be a press.
