@@ -1,0 +1,254 @@
+#
+# bsh-dbus-gs36naxfv.yaml -- Interface B/S/H/ freezer Siemens GS36NAXFV
+#
+# This file has been contributed by
+# (C) 2026 seime
+# https://github.com/seime
+#
+# Hardware: Bouni BSH-Board v1.1 (ESP32-C6), https://github.com/Bouni/BSH-Board
+#
+# More info:
+# https://github.com/hn/bsh-home-appliances/discussions/166
+#
+# (C) 2024-2026 Hajo Noerenberg
+# https://www.noerenberg.de/
+# https://github.com/hn/bsh-home-appliances
+#
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License version 3.0 as
+# published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License along
+# with this program. If not, see <http://www.gnu.org/licenses/gpl-3.0.txt>.
+#
+
+# !! Specifics for GS36NAXFV !!
+#
+# Board: AKO 785316-03 / BSH 8001056437 (EA300SP_EVO17_GSN/GSD_SE_600), one board for power,
+# control and display. The D-Bus is on the 3-pin header ST7 (GND, DATA, VBUS about 11 V),
+# which has nothing plugged in on this model.
+#
+# The bus is passive: nothing on it ever sends by itself, so listening alone gets nothing.
+# The only node, 0x1, answers the identity request (0x10.FF00, data C1) and 16-bit memory
+# reads, so this config reads the state from the node's RAM every 10 s:
+#
+#  0x10.F000  read request, data: reply-to (0xC1), length, address high, address low
+#  0xC1.F100  read reply: 2 header bytes, then the bytes read. The reply does not contain the
+#             address, so each area below is read with its own length, and the sensors pick
+#             their area by the length of the reply.
+#
+#  Area          Length  Contents
+#  0xF603        1       set temperature + 27 (9 = -18 °C). Not the copy at 0xF405: that one is
+#                        cleared at power-up and only filled again when the panel is used.
+#  0xF480-F486   7       F480 SUPER phase, F481 SUPER timer (minutes), F486 door (1 = open)
+#  0xF5A7-F5A8   2       F5A7 door alarm (4 = sounding)
+#  0xF5BC-F5C0   5       F5BC operating state, F5C0 bit 0x08 defrost (heater and drip time)
+#  0xF611-F613   3       F611 SUPER (4 = on)
+#  0xFE44-FE4B   8       FE45 target temperature (°C, signed; -35/-36 during SUPER),
+#                        FE48/49 compartment temperature, FE4A/4B second temperature
+#                        (probably ambient), both signed 8.8 fixed point, little endian
+#
+# The addresses were found by comparing RAM dumps before and after opening the door, changing
+# the setpoint and switching SUPER on and off; see the discussion. They are specific to this
+# board and firmware (ID string: ... 8001056437 | 0401211049 | EA78531603, firmware 05.11.19).
+#
+# Never read more than 16 bytes at a time. The node builds its reply in a buffer at 0xFE2E,
+# with the data from 0xFE34, so a longer reply runs over 0xFE44 and up: the target temperature
+# and other values the controller works with. A 26-byte read set the target to 0 °C, and the
+# freezer stopped cooling until the setpoint was changed on the panel. A power cut should repair
+# it as well: the controller sets the target from the stored setpoint at power-up.
+#
+# Sending (experimental, esphome-dev branch; read the warning in ESPHOME.md): this config only
+# sends read requests (F000). Never send writes (F2xx), flash commands (F3xx-F7xx) or restarts
+# (FD00, FDFF), and do not read FF00-FFFF, which is probably the chip's register area.
+#
+
+esphome:
+  name: bsh-dbus-gs36naxfv
+  friendly_name: BSH freezer GS36NAXFV
+
+external_components:
+  - source: github://hn/bsh-home-appliances@esphome-dev
+    components: [bshdbus]
+
+esp32:
+  board: esp32-c6-devkitc-1
+  variant: esp32c6
+  framework:
+    type: esp-idf
+
+logger:
+
+api:
+  encryption:
+    key: !secret api_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+status_led:
+  pin:
+    number: GPIO6
+    inverted: true
+
+# Bouni BSH-Board: D-Bus transceiver on GPIO4 (RX) / GPIO5 (TX)
+uart:
+  - id: dbus_uart
+    rx_pin: GPIO4
+    tx_pin: GPIO5
+    baud_rate: 9600
+    rx_full_threshold: 1  # ESP32: required for sending
+
+bshdbus:
+  id: dbus
+  uart_id: dbus_uart
+
+interval:
+  - interval: 10s
+    then:
+      - script.execute: read_state
+
+script:
+  # One read per area; the lengths differ, see the header. A missing reply leaves the sensors
+  # at their last value, the timeout filters below mark them unknown after a minute.
+  - id: read_state
+    mode: single
+    then:
+      - bshdbus.send:
+          dest: 0x10
+          command: 0xF000
+          data: [0xC1, 0x01, 0xF6, 0x03]
+      - delay: 200ms
+      - bshdbus.send:
+          dest: 0x10
+          command: 0xF000
+          data: [0xC1, 0x07, 0xF4, 0x80]
+      - delay: 200ms
+      - bshdbus.send:
+          dest: 0x10
+          command: 0xF000
+          data: [0xC1, 0x02, 0xF5, 0xA7]
+      - delay: 200ms
+      - bshdbus.send:
+          dest: 0x10
+          command: 0xF000
+          data: [0xC1, 0x05, 0xF5, 0xBC]
+      - delay: 200ms
+      - bshdbus.send:
+          dest: 0x10
+          command: 0xF000
+          data: [0xC1, 0x03, 0xF6, 0x11]
+      - delay: 200ms
+      - bshdbus.send:
+          dest: 0x10
+          command: 0xF000
+          data: [0xC1, 0x08, 0xFE, 0x44]
+
+sensor:
+  - platform: bshdbus
+    dest: 0xC1
+    command: 0xF100
+    sensors:
+      - name: Set temperature
+        device_class: temperature
+        unit_of_measurement: °C
+        accuracy_decimals: 0
+        lambda: |-
+          if (x.size() != 2 + 1) return {};
+          return x[2];
+        filters:
+          - offset: -27
+          - timeout: 60s
+      - name: Target temperature
+        device_class: temperature
+        unit_of_measurement: °C
+        accuracy_decimals: 0
+        lambda: |-
+          if (x.size() != 2 + 8) return {};
+          return (int8_t) x[3];
+        filters:
+          - timeout: 60s
+      - name: Temperature
+        device_class: temperature
+        state_class: measurement
+        unit_of_measurement: °C
+        accuracy_decimals: 1
+        lambda: |-
+          if (x.size() != 2 + 8) return {};
+          return (int16_t) encode_uint16(x[7], x[6]);
+        filters:
+          - multiply: 0.00390625  # 1/256
+          - timeout: 60s
+      - name: Ambient temperature
+        device_class: temperature
+        state_class: measurement
+        unit_of_measurement: °C
+        accuracy_decimals: 1
+        lambda: |-
+          if (x.size() != 2 + 8) return {};
+          return (int16_t) encode_uint16(x[9], x[8]);
+        filters:
+          - multiply: 0.00390625  # 1/256
+          - timeout: 60s
+      - name: SUPER timer
+        unit_of_measurement: min
+        entity_category: diagnostic
+        lambda: |-
+          if (x.size() != 2 + 7) return {};
+          return x[3];
+        filters:
+          - timeout: 60s
+
+binary_sensor:
+  - platform: bshdbus
+    dest: 0xC1
+    command: 0xF100
+    binary_sensors:
+      - name: Door
+        device_class: door
+        lambda: |-
+          if (x.size() != 2 + 7) return {};
+          return x[8] != 0;
+      - name: Door alarm
+        device_class: problem
+        lambda: |-
+          if (x.size() != 2 + 2) return {};
+          return x[2] != 0;
+      - name: Defrost
+        lambda: |-
+          if (x.size() != 2 + 5) return {};
+          return (x[6] & 0x08) != 0;
+      - name: SUPER
+        lambda: |-
+          if (x.size() != 2 + 3) return {};
+          return x[2] != 0;
+
+text_sensor:
+  - platform: bshdbus
+    dest: 0xC1
+    command: 0xF100
+    text_sensors:
+      - name: Operating state
+        lambda: |-
+          if (x.size() != 2 + 5) return {};
+          return std::to_string(x[2]);
+        filters:
+          - map:
+            - 0 -> Idle
+            - 1 -> Defrost
+            - 2 -> Cooling (start)
+            - 3 -> Cooling
+            - 5 -> Off (after cooling)
+            - 8 -> Door open
+            - 9 -> Transition
