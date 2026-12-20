@@ -233,6 +233,8 @@ acknowledgement byte right after the CRC, usually within less than 1 ms.
 The high nibble is that of the destination (DS & 0xF0), the low nibble the status:
 `0xA` for OK (can it be that it is "A" for "Acknowledgement", really?), `0x7` for a CRC error and `0x3` for a frame that is too long or a full receive buffer
 (only some firmware variants).
+Oddly, `0x3` mixes a permanent error (frame too long, a retry will fail again)
+with a temporary one (receive buffer full), so the sender cannot tell them apart.
 In practice almost every acknowledgement ends in `0xA`: some firmware variants
 never send `0x3`, and some can switch negative acknowledgements off entirely.
 
