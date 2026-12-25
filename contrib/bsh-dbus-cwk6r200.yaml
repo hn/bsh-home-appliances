@@ -16,10 +16,15 @@
 # dryness level / anti-crease / gentle drying keys, start, pause, door,
 # end of a timed and of a sensor-controlled programme.
 # Fault frame 0x1007 = class, code, service word (hi, lo); the panel shows
-# "E:" + code in decimal, class 1 is stored only (not displayed).
-# The power module also has a status block (motor, compressor, temperature)
-# that needs a subscription frame; not part of this read-only file, see the
-# discussion.
+# "E:" + code in decimal, class 1 is stored only (not displayed). Classes 08 to
+# 0C with code 01 to 03 are maintenance reminders, not faults: the panel shows
+# a symbol instead of "E:".
+# The power module also has a status block (0xCC/0xC00D: motor, compressor,
+# pump, temperature, step) that needs a subscription frame (1C.C00E 00 04)
+# AND an immediate 0xCA acknowledge of every block. bshdbus does not
+# acknowledge; a YAML lambda is ~6 ms too late, so the power module repeats
+# the block every ~38 ms instead of every 500 ms. This file therefore stays
+# strictly listen-only and does not include it.
 #
 # Read-only by default. Optional Start/Pause buttons that transmit on the bus
 # are included at the end of this file, commented out.
@@ -89,6 +94,7 @@ uart:
     rx_pin: GPIO4
     tx_pin: GPIO5
     baud_rate: 9600
+    rx_full_threshold: 1    # only needed for the optional parts that send
 
 output:
   - platform: gpio
@@ -98,17 +104,20 @@ output:
     id: activity_led
 
 bshdbus:
+  id: dbus
   uart_id: dbus_uart
   on_frame:
     # Uncomment to log every raw frame:
-    # - logger.log:
-    #     format: "frame dest 0x%02x cmd 0x%04x: %s"
-    #     args: [dest, command, format_hex_pretty(message).c_str()]
+    # - then:
+    #     - logger.log:
+    #         format: "frame dest 0x%02x cmd 0x%04x: %s"
+    #         args: [dest, command, format_hex_pretty(message).c_str()]
     # [TX] For the optional Start/Pause buttons insert the lambda from the
-    # section at the end of this file here.
-    - output.turn_on: activity_led
-    - delay: 20ms
-    - output.turn_off: activity_led
+    # section at the end of this file here, as a list item below its own "- then:".
+    - then:
+        - output.turn_on: activity_led
+        - delay: 20ms
+        - output.turn_off: activity_led
 
 sensor:
   - platform: bshdbus
@@ -161,6 +170,40 @@ sensor:
               if (std::isnan(x)) return {};
               return x;
   - platform: bshdbus
+    dest: 0x11
+    command: 0x1005
+    sensors:
+      # 0x1005 has sub-types, sent when the user turns the knob / changes the time /
+      # when the panel wakes up or sleeps. Sensors keep the last value.
+      # 06 pp = knob position. 1..8 = programme code 1..8, 9 = code 17 (Dessous),
+      # 10/11 = code 10/11. Probable only; positions 12..15 are assumed.
+      - id: bsh_knob_position
+        name: Knob position
+        entity_category: diagnostic
+        accuracy_decimals: 0
+        lambda: |-
+          if (x[0] != 0x06) return NAN;
+          return x[1];
+        filters:
+          - lambda: |-
+              if (std::isnan(x)) return {};
+              return x;
+      # 05 hh ll = preset time of the timed programmes in seconds (1200 = 20 min), 0 otherwise
+      - id: bsh_timed_preset
+        name: Timed preset
+        icon: mdi:timer-outline
+        unit_of_measurement: "s"
+        device_class: duration
+        entity_category: diagnostic
+        accuracy_decimals: 0
+        lambda: |-
+          if (x[0] != 0x05) return NAN;
+          return (x[1] << 8) | x[2];
+        filters:
+          - lambda: |-
+              if (std::isnan(x)) return {};
+              return x;
+  - platform: bshdbus
     dest: 0x21
     command: 0x1007
     sensors:
@@ -187,6 +230,22 @@ binary_sensor:
         name: Gentle drying
         icon: mdi:feather
         lambda: return x[6] & 4;
+  - platform: bshdbus
+    dest: 0x11
+    command: 0x1005
+    binary_sensors:
+      # 0E 02 21 = control panel awake, 0E 03 21 = panel standby (after ~5 min idle,
+      # together with status 4D). Sent on change only. Other 0x1005 frames keep the
+      # last value (returning nothing would reset the sensor to off); off until the first edge.
+      - id: bsh_panel_awake
+        name: Control panel awake
+        icon: mdi:monitor-shimmer
+        entity_category: diagnostic
+        lambda: |-
+          static bool awake = false;
+          if (x[0] == 0x0E && x[1] == 0x02) awake = true;
+          if (x[0] == 0x0E && x[1] == 0x03) awake = false;
+          return awake;
 
 text_sensor:
   - platform: bshdbus
@@ -199,9 +258,26 @@ text_sensor:
         icon: mdi:alert-circle-outline
         lambda: |-
           if (x.size() < 2 || x[1] == 0) return std::string("No fault");
+          // reminders: the panel shows a symbol, no "E:"
+          if (x[0] >= 0x08 && x[0] <= 0x0C && x[1] <= 3) return std::string("No fault");
           char b[8];
           snprintf(b, sizeof(b), "E:%02d", x[1] % 100);
           return std::string(b);
+      # 01 = lint filter (every 60 operating hours, seen), 02 and 03 = read from the
+      # firmware, 03 also reported for other dryers. Announced during the run,
+      # shown on the panel after it.
+      - id: bsh_maintenance
+        name: Maintenance
+        icon: mdi:wrench-outline
+        lambda: |-
+          if (x.size() < 2 || x[0] < 0x08 || x[0] > 0x0C) return std::string("0");
+          return std::to_string(x[1]);
+        filters:
+          - map:
+            - 0 -> None
+            - 1 -> Clean lint filter
+            - 2 -> Clean base unit
+            - 3 -> Empty container
   - platform: bshdbus
     dest: 0x11
     command: 0x1006
@@ -265,7 +341,8 @@ text_sensor:
           - map:
             - 3 -> Open
             - 6 -> Closed
-      # other byte-0 values are machine states; 0x0C is repeated every 30 s in every state and ignored
+      # other byte-0 values are machine states; 0x0C is repeated every 30 s in every state and ignored.
+      # 0x4D = panel standby notice, replaces the shown state until the next programme state.
       - id: bsh_status
         name: Status
         icon: mdi:tumble-dryer
@@ -273,7 +350,7 @@ text_sensor:
           // only the known programme states; door (29), periodic (0C) and other
           // codes (power-on handshake, switch-off, ...) keep the last state
           switch (x[0]) {
-            case 0x02: case 0x16: case 0x17: case 0x2E: case 0x31: break;
+            case 0x02: case 0x16: case 0x17: case 0x2E: case 0x31: case 0x4D: break;
             default: return std::string();
           }
           return std::to_string(x[0]);
@@ -282,11 +359,16 @@ text_sensor:
               if (x.empty()) return {};
               return x;
           - map:
-            - 46 -> Starting
+            # also the whole time while a "Fertig in" (finish in) time is running
+            - 46 -> Start accepted
             - 22 -> Running
-            - 23 -> Finished
-            - 2 -> Ended
+            # 17 = drying finished, the anti-crease starts (phase 05); 02 = all done
+            # (after the anti-crease time, or when it is ended early)
+            - 23 -> Drying finished
+            - 2 -> All done
             - 49 -> Start not confirmed
+            # 4D = control panel goes to standby after ~5 min idle (see 0x1005 0E 03)
+            - 77 -> Panel standby
   - platform: bshdbus
     dest: 0x11
     command: 0x1001
@@ -299,10 +381,11 @@ text_sensor:
           - map:
             - 1 -> Running
             - 3 -> Ready
-            # 04 = power-on hello of the UI module
-            - 4 -> Power on
+            # 04 = standby frame of the UI module, 5 min after the last key; also at power-on
+            - 4 -> Panel standby
             - 35 -> Start requested
-            - 36 -> Starting
+            # stays here for hours while a "Fertig in" (finish in) time is running
+            - 36 -> Starting or waiting (finish in)
   - platform: bshdbus
     dest: 0x21
     command: 0x1003
@@ -313,12 +396,19 @@ text_sensor:
         lambda: return std::to_string(x[0]);
         filters:
           - map:
-            - 5 -> Finished
+            # 05 = anti-crease (starts together with status 17, length = 0x1006 byte 1,
+            # 60 min by default, ends early if the user stops it)
+            - 5 -> Anti-crease
+            # 07 = all done, comes together with status 02
             - 7 -> Finished
             - 11 -> Drying
             # second drying stage after the moisture estimate (new remaining time)
             - 12 -> Drying
-            - 13 -> Finishing
+            # "plus" programmes: extra drying, 30 to 96 min with the compressor on.
+            # Others: end mark in the same second as status 17. Never the end by itself.
+            - 13 -> Extra drying
+            # end mark of the "plus" programmes, same second as status 17 and phase 05
+            - 14 -> Drying finished
 
 # =============================================================================
 # OPTIONAL: Start / Pause over the bus -- DISABLED
@@ -483,3 +573,218 @@ text_sensor:
 #     id: last_tx
 #     name: Last sent frame
 #     entity_category: diagnostic
+
+# =============================================================================
+# OPTIONAL: Best start with the "Fertig in" key -- WRITES TO THE MEMORY OF THE PANEL -- DISABLED
+#
+# Without this block the file only listens. Nothing is requested, sent or written.
+#
+# What it does: "Fertig in" (finish in) is pressed once at the panel, the time shown is
+# replaced by best start + programme time + 5 min. Look at it, then press Start at the
+# dryer. The dryer counts down and starts by itself. A plain start is not touched, a time
+# changed by hand afterwards is kept. This block never sends a start.
+#
+# How: no frame contains this time, so it is read from the panel's RAM once per heartbeat
+# while the dryer is ready, and written with 0xF201: two bytes at two fixed addresses.
+# Before every write the panel firmware (checksum of the routine that uses the address),
+# the panel state and the present time are checked. Any mismatch: nothing is written.
+# The time is read back, a lost write is repeated at the next heartbeat (3 attempts).
+# The display rounds up to full hours, the dryer counts the exact minutes.
+#
+# ONLY for CWK6R200/05 with the same panel firmware. On another appliance these addresses
+# hold something else. Do not adapt them by guessing. At your own risk.
+#
+# To enable:
+#   1. external_components: change @master to @esphome-dev (sending is only available there)
+#   2. remove the leading "# " of every line below the marker
+#   3. let Home Assistant write the minutes until the best start to "Best start in" at
+#      least every 30 min, and turn on "Use best start"
+# =============================================================================
+#
+# >>> best start
+# packages:
+#   best_start:
+#     globals:
+#       - id: ss_reply
+#         type: std::vector<uint8_t>
+#       - id: ss_state          # 0 = no time chosen, 1 = just chosen, 2 = done or set by hand
+#         type: int
+#         initial_value: "2"    # a time chosen before this board started is not touched
+#       - id: ss_since          # millis() of the key press
+#         type: uint32_t
+#       - id: ss_best_at        # millis() of the last "Best start in"
+#         type: uint32_t
+#       - id: ss_target         # minutes to write, 0 = nothing to do
+#         type: int
+#       - id: ss_tries          # write attempts for this key press
+#         type: int
+#       - id: ss_before         # time chosen by the key, before the first write
+#         type: int
+#       - id: ss_panel_ok       # panel firmware checked since boot
+#         type: bool
+#
+#     switch:
+#       - platform: template
+#         id: ss_enabled
+#         name: Use best start
+#         icon: mdi:leaf-circle-outline
+#         optimistic: true
+#         restore_mode: RESTORE_DEFAULT_OFF
+#
+#     number:
+#       - platform: template
+#         id: ss_best
+#         name: Best start in
+#         icon: mdi:clock-star-four-points-outline
+#         unit_of_measurement: min
+#         min_value: -1         # -1 = not known
+#         max_value: 1440
+#         step: 1
+#         initial_value: -1
+#         optimistic: true
+#         set_action:
+#           - globals.set:
+#               id: ss_best_at
+#               value: !lambda return millis();
+#
+#     sensor:
+#       - platform: bshdbus
+#         dest: 0x11
+#         command: 0x1001
+#         sensors:
+#           - id: ss_control    # 3 = ready
+#             internal: true
+#             lambda: return x[0];
+#
+#     bshdbus:
+#       on_frame:
+#         # replies to our read requests: module, length, 16 bytes
+#         - dest: 0xC1
+#           command: 0xF100
+#           then:
+#             - lambda: if (message.size() == 18 && message[0] == 0x20) id(ss_reply).assign(message.begin() + 2, message.end());
+#         - dest: 0xC1
+#           command: 0xF101
+#           then:
+#             - lambda: if (message.size() == 18 && message[0] == 0x20) id(ss_reply).assign(message.begin() + 2, message.end());
+#         # heartbeat: the bus is quiet afterwards
+#         - dest: 0x0F
+#           command: 0xE000
+#           then:
+#             - if:
+#                 condition:
+#                   lambda: return id(ss_enabled).state && id(ss_control).state == 3 && !id(ss_run).is_running();
+#                 then:
+#                   - script.execute: ss_run
+#
+#     script:
+#       # reads 16 bytes, ss_reply is empty if there was no answer
+#       - id: ss_read
+#         mode: single
+#         parameters:
+#           addr: int
+#         then:
+#           - lambda: id(ss_reply).clear();
+#           - bshdbus.send:
+#               id: dbus
+#               dest: 0x20
+#               command: !lambda "return addr > 0xFFFF ? 0xF001 : 0xF000;"
+#               data: !lambda |-
+#                 std::vector<uint8_t> d = {0xC1, 16};
+#                 if (addr > 0xFFFF) { d.push_back(0); d.push_back(addr >> 16); }
+#                 d.push_back(addr >> 8);
+#                 d.push_back(addr);
+#                 return d;
+#           - wait_until:
+#               condition:
+#                 lambda: return !id(ss_reply).empty();
+#               timeout: 400ms
+#
+#       - id: ss_run
+#         mode: single
+#         then:
+#           - script.execute: { id: ss_read, addr: 0xFEFC0 }    # "finish in", minutes, FFFF = off
+#           - script.wait: ss_read
+#           - lambda: |-
+#               id(ss_target) = 0;
+#               if (id(ss_reply).empty()) return;
+#               const int shown = id(ss_reply)[0] | id(ss_reply)[1] << 8;
+#               if (shown < 1 || shown > 1440) { id(ss_state) = 0; return; }
+#               if (id(ss_state) == 0) { id(ss_state) = 1; id(ss_tries) = 0; id(ss_since) = millis(); }
+#               if (id(ss_state) != 1) return;
+#               const uint32_t age = millis() - id(ss_best_at);
+#               if (id(ss_best).state < 0 || age > 30 * 60000 || std::isnan(id(bsh_time_remaining).state)) {
+#                 if (millis() - id(ss_since) > 60000) {
+#                   ESP_LOGW("best_start", "no current best start, the time stays");
+#                   id(ss_state) = 2;
+#                 }
+#                 return;
+#               }
+#               // at least 3 min ahead: time to look at it and press Start
+#               const int best = std::max(3, (int) id(ss_best).state - (int) (age / 60000));
+#               id(ss_target) = std::min(1440, best + (int) ceilf(id(bsh_time_remaining).state - 0.01f) + 5);
+#           - if:
+#               condition:
+#                 lambda: return id(ss_target) > 0;
+#               then:
+#                 - script.execute: ss_write
+#                 - script.wait: ss_write
+#
+#       - id: ss_write
+#         mode: single
+#         then:
+#           # 1. panel firmware, once per boot
+#           - if:
+#               condition:
+#                 lambda: return !id(ss_panel_ok);
+#               then:
+#                 - script.execute: { id: ss_read, addr: 0xE65A }
+#                 - script.wait: ss_read
+#                 - lambda: |-
+#                     if (id(ss_reply).empty()) return;
+#                     id(ss_panel_ok) = crc16be(id(ss_reply).data(), 16, 0x0, 0x1021, false, false) == 0x2182;
+#                     if (!id(ss_panel_ok)) {
+#                       ESP_LOGE("best_start", "unknown panel firmware, nothing is written");
+#                       id(ss_state) = 2;
+#                     }
+#           # 2. panel at rest, 3. a time is chosen
+#           - script.execute: { id: ss_read, addr: 0xFF380 }
+#           - script.wait: ss_read
+#           - lambda: if (id(ss_reply).empty() || id(ss_reply)[2] != 1) id(ss_target) = 0;
+#           - script.execute: { id: ss_read, addr: 0xFEFC0 }
+#           - script.wait: ss_read
+#           - lambda: |-
+#               const int shown = id(ss_reply).empty() ? 0 : id(ss_reply)[0] | id(ss_reply)[1] << 8;
+#               if (shown < 1 || shown > 1440) id(ss_target) = 0;
+#               if (id(ss_tries) == 0) {
+#                 id(ss_before) = shown;
+#               } else if (shown > 0 && shown != id(ss_before)) {
+#                 id(ss_state) = 2;    // written after all, or changed by hand: leave it
+#                 id(ss_target) = 0;
+#               }
+#           - if:
+#               condition:
+#                 lambda: return id(ss_panel_ok) && id(ss_target) > 0 && id(ss_control).state == 3;
+#               then:
+#                 # at most 3 attempts, a frame can get lost on the bus
+#                 - lambda: if (++id(ss_tries) >= 3) id(ss_state) = 2;
+#                 - bshdbus.send:    # the time
+#                     id: dbus
+#                     dest: 0x20
+#                     command: 0xF201
+#                     data: !lambda "return {0x02, 0x00, 0x0F, 0xEF, 0xC0, (uint8_t) id(ss_target), (uint8_t) (id(ss_target) >> 8)};"
+#                 - bshdbus.send:    # its copy for the display
+#                     id: dbus
+#                     dest: 0x20
+#                     command: 0xF201
+#                     data: !lambda "return {0x02, 0x00, 0x0F, 0xF4, 0x24, (uint8_t) id(ss_target), (uint8_t) (id(ss_target) >> 8)};"
+#                 - script.execute: { id: ss_read, addr: 0xFEFC0 }
+#                 - script.wait: ss_read
+#                 - lambda: |-
+#                     const int shown = id(ss_reply).empty() ? 0 : id(ss_reply)[0] | id(ss_reply)[1] << 8;
+#                     if (shown == id(ss_target) || shown == id(ss_target) - 1) {
+#                       ESP_LOGI("best_start", "finish in %d min set", shown);
+#                       id(ss_state) = 2;
+#                     } else {
+#                       ESP_LOGW("best_start", "attempt %d not taken over, the panel says %d min", id(ss_tries), shown);
+#                     }
