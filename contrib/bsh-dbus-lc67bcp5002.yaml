@@ -1,0 +1,762 @@
+#
+# bsh-dbus-lc67bcp5002.yaml -- Interface B/S/H/ extractor hood LC67BCP50/02
+# 
+# This file was contributed by red-black-bonsai
+# https://github.com/red-black-bonsai
+# based on the telegram documentation by L45eMy in 
+# https://github.com/hn/bsh-home-appliances/discussions/171
+#
+# Discussion for this machine / config can be found here:
+# https://github.com/hn/bsh-home-appliances/discussions/xxx
+#
+#
+# (C) 2024-2025 Hajo Noerenberg
+#
+# Usage: Config (pinout) for Bouni's board: https://github.com/Bouni/BSH-Board
+#
+# http://www.noerenberg.de/
+# https://github.com/hn/bsh-home-appliances
+#
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License version 3.0 as
+# published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License along
+# with this program. If not, see <http://www.gnu.org/licenses/gpl-3.0.txt>.
+#
+
+esphome:
+  name: extractor-hood
+  friendly_name: BSH Extractor Hood LC67BCP5002
+
+external_components:
+  # - source: github://hn/bsh-home-appliances@master
+  - source: github://hn/bsh-home-appliances@esphome-dev
+
+esp32:
+  board: esp32-c6-devkitc-1
+  variant: esp32c6
+  framework:
+    type: esp-idf
+    advanced:
+      flash_chip: generic
+
+logger:
+  level: VERBOSE
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+
+ota:
+  - platform: esphome
+    encryption:
+
+web_server:
+  ota: false
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+  # Enable fallback hotspot (captive portal) in case wifi connection fails
+  ap:
+    ssid: "BSH Fallback Hotspot"
+    password: !secret wifi_ap_password
+
+captive_portal:
+
+status_led:
+  pin:
+    number: GPIO6
+    inverted: true
+
+output:
+  - platform: gpio
+    pin:
+      number: GPIO7
+      inverted: true
+    id: activity_led
+
+uart:
+  id: dbus_uart
+  rx_pin: GPIO4
+  tx_pin: GPIO5
+  baud_rate: 9600
+  rx_full_threshold: 1   # ESP32: required for sending
+
+bshdbus:
+  id: dbus
+  uart_id: dbus_uart
+  node_id: 0xC           # only needed for broadcasts
+  on_frame:
+    - logger.log:
+        format: "Received frame dest 0x%02x cmd 0x%04x: 0x%s"
+        args: [dest, command, format_hex(message).c_str()]
+        level: VERBOSE
+    - output.turn_on: activity_led
+    - delay: 20ms
+    - output.turn_off: activity_led
+
+sensor:
+  - platform: bshdbus
+    dest: 0x01
+    command: 0x5100
+    sensors:
+      # ################ Bus Activity
+      - id: raw_bus_activity
+        internal: true
+        lambda: return 1;
+        filters:
+          - timeout:
+              timeout: 2s
+              value: !lambda return 0;
+          - delta: 0
+        on_value:
+          then:
+            - binary_sensor.template.publish:
+                id: bsh_eh_bus_activity
+                state: !lambda 'return x > 0;'
+
+      # ################ Light
+      - id: bsh_eh_light_brightness
+        icon: mdi:brightness-6
+        name: "Light Brightness"
+        unit_of_measurement: "%"
+        accuracy_decimals: 0
+        lambda: return x[2];
+        filters:
+          - multiply: 0.4385964912  # 100 / 228
+          - delta: 0
+
+      # ################ Fan Power
+      - id: bsh_eh_fan_power
+        icon: mdi:fan
+        name: "Fan Power"
+        unit_of_measurement: "%"
+        accuracy_decimals: 0
+        lambda: return x[0];
+        filters:
+          - delta: 0
+
+      # ################ Fan Level
+      - id: bsh_eh_fan_level
+        icon: mdi:fan
+        name: "Fan Level"
+        accuracy_decimals: 0
+        lambda: return x[1] & 0x0F;
+        filters:
+          - delta: 0
+        # level is only in the lower nibble, higher nibble always 2, ignore
+        on_value:
+          then:
+            - lambda: |-
+                id(bsh_eh_fan_level_control).publish_state(x);
+
+  - platform: bshdbus
+    dest: 0x01
+    command: 0x5101
+    sensors:
+      # ################ Grease Filter
+      - id: bsh_eh_grease_filter_saturation
+        icon: mdi:liquid-spot
+        name: "Grease Filter Saturation"
+        unit_of_measurement: "%"
+        accuracy_decimals: 0
+        lambda: return x[0];
+        filters:
+          - multiply: 0.497512438  # 100.0 / 0xc9
+          - delta: 0
+
+      # ################ Odour Filter
+      - id: bsh_eh_odour_filter_saturation
+        icon: mdi:air-filter
+        name: "Odour Filter Saturation"
+        unit_of_measurement: "%"
+        accuracy_decimals: 0
+        lambda: return x[1];
+        filters:
+          - multiply: 0.497512438  # 100.0 / 0xc9
+          - delta: 0
+
+  # Minute timer
+  - platform: bshdbus
+    dest: 0x01
+    command: 0x512E
+    sensors:
+      - id: bsh_eh_minute_timer
+        name: "Minute Timer"
+        icon: mdi:timer-outline
+        unit_of_measurement: "min"
+        accuracy_decimals: 0
+        lambda: return x[0];
+        filters:
+          - timeout:
+              timeout: 65s
+          - delta: 0
+
+  # Second timer
+  - platform: bshdbus
+    dest: 0x01
+    command: 0x5226
+    sensors:
+      - id: bsh_eh_second_timer
+        name: "Second Timer"
+        icon: mdi:timer-outline
+        unit_of_measurement: "s"
+        accuracy_decimals: 0
+        lambda: return x[0];
+        filters:
+          - timeout: 2s
+          - delta: 0
+
+binary_sensor:
+  # ################ Bus Activity
+  - platform: template
+    id: bsh_eh_bus_activity
+    icon: mdi:bus
+    name: "Bus Activity"
+
+  - platform: bshdbus
+    dest: 0x01
+    command: 0x5100
+    binary_sensors:
+
+      # ################ Light
+      - id: bsh_eh_light
+        name: "Light"
+        icon: mdi:lightbulb
+        lambda: return x[2] > 0;
+        on_state:
+          then:
+            - switch.template.publish:
+                id: bsh_eh_light_switch
+                state: !lambda 'return x;'
+
+      # ################ Touch Tone
+      # sensor is not internal because the touch tone switch doesn't work as expected yet
+      - id: bsh_eh_touch_tone
+        icon: mdi:volume-high
+        name: "Touch Tone"
+        lambda: return (x[4] & 0x04) != 0;
+        on_state:
+          then:
+            - switch.template.publish:
+                id: bsh_eh_touch_tone_switch
+                state: !lambda 'return x;'
+
+text_sensor:
+  - platform: bshdbus
+    dest: 0x01
+    command: 0x5100
+    text_sensors:
+      # ################ Fan
+      - id: bsh_eh_fan_mode
+        icon: mdi:fan-clock
+        name: "Fan Mode"
+        lambda: return std::to_string((x[4] >> 4) & 0x0F);
+        filters:
+          - map:
+            - 0 -> normal
+            - 1 -> run-on
+            - 2 -> intensive
+
+  - platform: bshdbus
+    dest: 0x01
+    command: 0x5101
+    text_sensors:
+      # ################ Air Mode
+      - id: bsh_eh_air_mode
+        icon: mdi:home-export-outline
+        name: "Air Mode"
+        lambda: return std::to_string(x[2] & 0x01);
+        filters:
+          - map:
+            - 0 -> extraction
+            - 1 -> recirculation
+
+
+# ################ Controls
+
+switch:
+  # Switch Light
+  - platform: template
+    id: bsh_eh_light_switch
+    icon: mdi:lightbulb
+    name: "Light Switch"
+    turn_on_action:
+      - if:
+          condition:
+            binary_sensor.is_off: bsh_eh_light
+          then:
+            - script.execute: bsh_eh_toggle_light
+
+    turn_off_action:
+      - if:
+          condition:
+            binary_sensor.is_on: bsh_eh_light
+          then:
+            - script.execute: bsh_eh_toggle_light
+
+  # Switch Touch Tone
+  # Doesn't work sometimes for unknown reasons
+  - platform: template
+    id: bsh_eh_touch_tone_switch
+    icon: mdi:volume-high
+    name: "Touch Tone"
+    turn_on_action:
+      - script.execute:
+          id: bsh_eh_set_touch_tone
+          tone_flag: 1
+    turn_off_action:
+      - script.execute:
+          id: bsh_eh_set_touch_tone
+          tone_flag: 0
+
+# Switch Fan Level
+number:
+  - platform: template
+    id: bsh_eh_fan_level_control
+    name: "Fan Level Control"
+    icon: mdi:fan
+    min_value: 0
+    max_value: 3
+    step: 1
+    set_action:
+      - script.execute:
+          id: bsh_eh_set_fan_level
+          fan_level: !lambda return static_cast<int>(x);
+
+# Select Fan Program
+# This select does not keep state, used only for switching.
+select:
+  - platform: template
+    id: bsh_eh_fan_program_select
+    name: "Select Fan Program"
+    icon: mdi:fan
+    optimistic: true
+    options:
+      - "select one"
+      - "1 ->"
+      - "1"
+      - "2"
+      - "3"
+      - "1 int"
+      - "2 int"
+      - "boost"
+    set_action:
+      - if:
+          condition:
+            lambda: return x == "1 ->";
+          then:
+            - script.execute:
+                id: bsh_eh_set_run_on_timer
+                duration: 10
+                fan_level: 1
+      - if:
+          condition:
+            lambda: return (x == "1") || (x == "2") || (x == "3");
+          then:
+            - script.execute:
+                id: bsh_eh_set_fan_level
+                fan_level: !lambda return atoi(x.c_str());
+      - if:
+          condition:
+            lambda: return x == "1 int";
+          then:
+            - script.execute:
+                id: bsh_eh_set_intensive_timer
+                duration: 6
+                fan_level_during: 4
+                fan_level_after: 3
+      - if:
+          condition:
+            lambda: return x == "2 int";
+          then:
+            - script.execute:
+                id: bsh_eh_set_intensive_timer
+                duration: 6
+                fan_level_during: 5
+                fan_level_after: 3
+      - if:
+          condition:
+            lambda: return x == "boost";
+          then:
+            - script.execute:
+                id: bsh_eh_set_boost_timer
+                duration_s: 20
+                fan_level_during: 5
+                fan_level_after: 2
+      - delay: 3s
+      - lambda: |-
+          id(bsh_eh_fan_program_select).publish_state("select one");
+
+  # Select Filter & Air Mode
+  # This select does not keep state, used only for switching.
+  # Setting the filter mode seems to reset the filter state counters.
+  - platform: template
+    id: bsh_eh_filter_mode_select
+    name: "Select Filter Mode"
+    icon: mdi:air-filter
+    optimistic: true
+    options:
+      - "select one"
+      - "extraction mode"
+      - "non-regenerative filter"
+      - "regenerative filter"
+    set_action:
+      - if:
+          condition:
+            lambda: return x == "extraction mode";
+          then:
+            - script.execute:
+                id: bsh_eh_set_filter_type
+                filter_type: 1
+            - script.execute:
+                id: bsh_eh_set_air_mode
+                air_mode: 0
+      - if:
+          condition:
+            lambda: return x == "non-regenerative filter";
+          then:
+            - script.execute:
+                id: bsh_eh_set_filter_type
+                filter_type: 2
+            - script.execute:
+                id: bsh_eh_set_air_mode
+                air_mode: 1
+      - if:
+          condition:
+            lambda: return x == "regenerative filter";
+          then:
+            - script.execute:
+                id: bsh_eh_set_filter_type
+                filter_type: 3
+            - script.execute:
+                id: bsh_eh_set_air_mode
+                air_mode: 1
+      - delay: 3s
+      - lambda: |-
+          id(bsh_eh_filter_mode_select).publish_state("select one");
+
+button:
+  # ESP reboot
+  - platform: restart
+    name: "Restart ESP"
+    entity_category: diagnostic
+
+  # Boost
+  - platform: template
+    id: bsh_eh_boost
+    name: "Boost"
+    icon: mdi:fan-chevron-up
+    on_press:
+      - script.execute:
+          id: bsh_eh_set_boost_timer
+          duration_s: 20
+          fan_level_during: 5
+          fan_level_after: 2
+
+  # Long Boost
+  # this invents a new 'long boost' mode that isn't present in the hood's ui panel.
+  # you can define boost, intensive, and run-on modes with different timers and levels if you want.
+  - platform: template
+    id: bsh_eh_long_boost
+    name: "Long Boost"
+    icon: mdi:fan-chevron-up
+    on_press:
+      - script.execute:
+          id: bsh_eh_set_boost_timer
+          duration_s: 60
+          fan_level_during: 5
+          fan_level_after: 2
+
+  # Run-on
+  - platform: template
+    id: bsh_eh_run_on
+    name: "Run-on"
+    icon: mdi:fan-clock
+    on_press:
+      - script.execute: bsh_eh_wake_up_if_sleeping
+      - script.execute:
+          id: bsh_eh_set_run_on_timer
+          duration: 10
+          fan_level: 1
+
+  # Reset grease filter
+  # set the grease / metal filter back to 0% after cleaning filter
+  - platform: template
+    id: bsh_eh_reset_grease_filter
+    name: "Reset grease filter state"
+    icon: mdi:liquid-spot
+    on_press:
+      - script.execute: bsh_eh_wake_up_if_sleeping
+      - script.execute:
+          id: bsh_eh_reset_grease_filter_state
+
+  # Reset odour filter
+  # set the odour / charcoal filter back to 0% after changing filter
+  - platform: template
+    id: bsh_eh_reset_odour_filter
+    name: "Reset odour filter state"
+    icon: mdi:air-filter
+    on_press:
+      - script.execute: bsh_eh_wake_up_if_sleeping
+      - script.execute:
+          id: bsh_eh_reset_odour_filter_state
+
+
+# ################ Scripts
+
+script:
+  # wake up if bus sleeps
+  - id: bsh_eh_wake_up_if_sleeping
+    mode: single
+    then:
+      - if:
+          condition:
+            binary_sensor.is_off: bsh_eh_bus_activity
+          then:
+            - bshdbus.send:
+                dest: 0x31
+                command: 0x5120
+            - delay: 100ms
+
+  # toggle light
+  - id: bsh_eh_toggle_light
+    mode: single
+    then:
+      - script.execute: bsh_eh_wake_up_if_sleeping
+
+      # button press
+      - bshdbus.send:
+          dest: 0x31
+          command: 0x5106
+          data: [0x01]
+          continue_on_error: false
+
+      - delay: 200ms
+
+      # button release
+      - bshdbus.send:
+          dest: 0x31
+          command: 0x5106
+          data: [0x00]
+          continue_on_error: false
+
+  # set fan level
+  - id: bsh_eh_set_fan_level
+    parameters:
+      fan_level: int
+    mode: restart
+    then:
+      - script.execute: bsh_eh_wake_up_if_sleeping
+      - bshdbus.send:
+          dest: 0x31
+          command: 0x5105
+          data: !lambda |-
+            return {
+              0x00,
+              static_cast<uint8_t>(fan_level),
+              0x00,
+              0x00
+            };
+          continue_on_error: false
+
+  # set intensive timer
+  - id: bsh_eh_set_intensive_timer
+    parameters:
+      duration: int # in minutes
+      fan_level_during: int
+      fan_level_after: int
+    mode: restart
+    then:
+      - script.execute: bsh_eh_wake_up_if_sleeping
+
+      # set timer
+      - bshdbus.send:
+          dest: 0x31
+          command: 0x5122
+          data: !lambda |-
+            return {
+              static_cast<uint8_t>(duration),
+              static_cast<uint8_t>(fan_level_during),
+              static_cast<uint8_t>(fan_level_after)
+            };
+          continue_on_error: false
+      # activate timer
+      - bshdbus.send:
+          dest: 0x31
+          command: 0x5125
+          continue_on_error: false
+
+  # set run-on timer
+  - id: bsh_eh_set_run_on_timer
+    parameters:
+      duration: int # in minutes
+      fan_level: int
+    mode: restart
+    then:
+      - script.execute: bsh_eh_wake_up_if_sleeping
+
+      # set timer
+      - bshdbus.send:
+          dest: 0x31
+          command: 0x512a
+          data: !lambda |-
+            return {
+              static_cast<uint8_t>(duration),
+              static_cast<uint8_t>(fan_level)
+            };
+          continue_on_error: false
+      # activate timer
+      - bshdbus.send:
+          dest: 0x31
+          command: 0x511c
+          continue_on_error: false
+
+  # set boost timer
+  - id: bsh_eh_set_boost_timer
+    parameters:
+      duration_s: int # in seconds
+      fan_level_during: int
+      fan_level_after: int
+    mode: restart
+    then:
+      - script.execute: bsh_eh_wake_up_if_sleeping
+
+      # set timer
+      - bshdbus.send:
+          dest: 0x31
+          command: 0x5220
+          data: !lambda |-
+            return {
+              static_cast<uint8_t>(duration_s),
+              0x00,
+              static_cast<uint8_t>(fan_level_during),
+              static_cast<uint8_t>(fan_level_after)
+            };
+          continue_on_error: false
+      # activate timer
+      - bshdbus.send:
+          dest: 0x31
+          command: 0x5223
+          continue_on_error: false
+
+  # reset odour filter state
+  - id: bsh_eh_reset_odour_filter_state
+    mode: restart
+    then:
+      - if:
+          condition:
+            lambda: return !id(bsh_eh_fan_level).has_state() || id(bsh_eh_fan_level).state != 0;
+          then:
+            - logger.log:
+                level: WARN
+                format: "Can't reset odour filter state while fan is on"
+          else:
+            - script.execute: bsh_eh_wake_up_if_sleeping
+            - bshdbus.send:
+                dest: 0x31
+                command: 0x5107
+
+  # reset grease filter state
+  - id: bsh_eh_reset_grease_filter_state
+    mode: restart
+    then:
+      - if:
+          condition:
+            lambda: return !id(bsh_eh_fan_level).has_state() || id(bsh_eh_fan_level).state != 0;
+          then:
+            - logger.log:
+                level: WARN
+                format: "Can't reset grease filter state while fan is on"
+          else:
+            - script.execute: bsh_eh_wake_up_if_sleeping
+            - bshdbus.send:
+                dest: 0x31
+                command: 0x5108
+
+  # set air mode
+  - id: bsh_eh_set_air_mode
+    parameters:
+      air_mode: int
+        # 0 -> extraction
+        # 1 -> recirculation  
+    mode: restart
+    then:
+      - if:
+          condition:
+            lambda: return !id(bsh_eh_fan_level).has_state() || id(bsh_eh_fan_level).state != 0;
+          then:
+            - logger.log:
+                level: WARN
+                format: "Can't set air mode while fan is on"
+          else:
+            - script.execute: bsh_eh_wake_up_if_sleeping
+            - bshdbus.send:
+                dest: 0x31
+                command: 0x5109
+                data: !lambda |-
+                  return {static_cast<uint8_t>(air_mode)};
+
+  # set filter type
+  - id: bsh_eh_set_filter_type
+    parameters:
+      filter_type: int
+        # 1 -> no filter (for extraction mode)
+        # 2 -> non-regenerative filter
+        # 3 -> regenerative filter
+    mode: restart
+    then:
+      - if:
+          condition:
+            lambda: return !id(bsh_eh_fan_level).has_state() || id(bsh_eh_fan_level).state != 0;
+          then:
+            - logger.log:
+                level: WARN
+                format: "Can't set filter type while fan is on"
+          else:
+            - script.execute: bsh_eh_wake_up_if_sleeping
+            - bshdbus.send:
+                dest: 0x31
+                command: 0x5126
+                data: !lambda |-
+                  switch (filter_type) {
+                    case 2:
+                      return { 0x28, 0x00, 0x00, 0x00, 0xe0, 0x01, 0x00, 0x00 };
+                    case 3:
+                      return { 0x28, 0x00, 0x00, 0x00, 0x50, 0x00, 0x00, 0x00 };
+                    case 1:
+                    default:
+                      return { 0x28, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+                  }            
+
+  # set touch tone
+  - id: bsh_eh_set_touch_tone
+    parameters:
+      tone_flag: int
+        # 0 -> off
+        # 1 -> on
+    mode: restart
+    then:
+      - if:
+          condition:
+            lambda: return !id(bsh_eh_fan_level).has_state() || id(bsh_eh_fan_level).state != 0;
+          then:
+            - logger.log:
+                level: WARN
+                format: "Can't set touch tone while fan is on"
+          else:
+            - script.execute: bsh_eh_wake_up_if_sleeping
+            - bshdbus.send:
+                dest: 0x31
+                command: 0x5115
+                data: !lambda |-
+                  return {static_cast<uint8_t>(tone_flag)};
