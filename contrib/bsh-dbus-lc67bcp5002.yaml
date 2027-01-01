@@ -6,8 +6,8 @@
 # based on the telegram documentation by L45eMy in 
 # https://github.com/hn/bsh-home-appliances/discussions/171
 #
-# Discussion for this machine / config can be found here:
-# https://github.com/hn/bsh-home-appliances/discussions/xxx
+# Discussion for LC67BCP50/02 can be found here:
+# https://github.com/hn/bsh-home-appliances/discussions/179
 #
 #
 # (C) 2024-2025 Hajo Noerenberg
@@ -232,6 +232,7 @@ binary_sensor:
       - id: bsh_eh_light
         name: "Light"
         icon: mdi:lightbulb
+        trigger_on_initial_state: true
         lambda: return x[2] > 0;
         on_state:
           then:
@@ -240,10 +241,10 @@ binary_sensor:
                 state: !lambda 'return x;'
 
       # ################ Touch Tone
-      # sensor is not internal because the touch tone switch doesn't work as expected yet
       - id: bsh_eh_touch_tone
         icon: mdi:volume-high
         name: "Touch Tone"
+        trigger_on_initial_state: true
         lambda: return (x[4] & 0x04) != 0;
         on_state:
           then:
@@ -305,7 +306,7 @@ switch:
             - script.execute: bsh_eh_toggle_light
 
   # Switch Touch Tone
-  # Doesn't work sometimes for unknown reasons
+  # only works when fan switched off
   - platform: template
     id: bsh_eh_touch_tone_switch
     icon: mdi:volume-high
@@ -343,6 +344,7 @@ select:
     optimistic: true
     options:
       - "select one"
+      - "0"
       - "1 ->"
       - "1"
       - "2"
@@ -361,7 +363,7 @@ select:
                 fan_level: 1
       - if:
           condition:
-            lambda: return (x == "1") || (x == "2") || (x == "3");
+            lambda: return (x == "0") || (x == "1") || (x == "2") || (x == "3");
           then:
             - script.execute:
                 id: bsh_eh_set_fan_level
@@ -400,6 +402,7 @@ select:
   # Select Filter & Air Mode
   # This select does not keep state, used only for switching.
   # Setting the filter mode seems to reset the filter state counters.
+  # only works when fan switched off
   - platform: template
     id: bsh_eh_filter_mode_select
     name: "Select Filter Mode"
@@ -491,6 +494,7 @@ button:
 
   # Reset grease filter
   # set the grease / metal filter back to 0% after cleaning filter
+  # only works when fan switched off
   - platform: template
     id: bsh_eh_reset_grease_filter
     name: "Reset grease filter state"
@@ -502,6 +506,7 @@ button:
 
   # Reset odour filter
   # set the odour / charcoal filter back to 0% after changing filter
+  # only works when fan switched off
   - platform: template
     id: bsh_eh_reset_odour_filter
     name: "Reset odour filter state"
@@ -521,7 +526,7 @@ script:
     then:
       - if:
           condition:
-            binary_sensor.is_off: bsh_eh_bus_activity
+            lambda: return !id(bsh_eh_bus_activity).has_state() || !id(bsh_eh_bus_activity).state;
           then:
             - bshdbus.send:
                 dest: 0x31
