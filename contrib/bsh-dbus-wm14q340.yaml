@@ -1,0 +1,302 @@
+# Siemens WM14Q340 (board EPW65924), passive D-Bus listener
+#
+# Based on bsh-dbus-wm14q441.yaml (C) 2025 fkzle, GPL-3.0
+# https://github.com/hn/bsh-home-appliances, (C) 2024 Hajo Noerenberg
+#
+# Notes:
+#  - 14.10-xx (program, temperature, spin speed, options) is only sent on selection
+#    or change, often before the ESP is online, so these may stay unknown.
+#  - Remaining time is sent sporadically, mainly on module changes. The 60 reported
+#    after "Fertig" (finished) is a reset value.
+#  - After an ESP restart, values stay unknown until the frame is sent again.
+#
+# Required entries in secrets.yaml:
+#   wifi_ssid, wifi_password, fallback_ap_password (min. 8 characters),
+#   api_encryption_key (32 bytes, base64)
+
+esphome:
+  name: waschmaschine
+  friendly_name: Waschmaschine
+  min_version: 2026.9.0
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+    advanced:
+      minimum_chip_revision: "3.1"  # remove for older chips
+      sram1_as_iram: true  # needs a current bootloader: flash once via USB
+
+logger:
+  level: WARN
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+
+ota:
+  - platform: esphome
+    encryption:  # reuses the API key
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  # output_power: 10dB  # enable if Wi-Fi peaks cause supply drops on VBUS
+  ap:
+    password: !secret fallback_ap_password
+
+captive_portal:
+
+external_components:
+  - source: github://hn/bsh-home-appliances@master
+
+uart:
+  id: dbus_uart
+  rx_pin: GPIO18  # listen-only, no tx_pin
+  baud_rate: 9600
+
+bshdbus:
+  uart_id: dbus_uart
+
+binary_sensor:
+  - platform: bshdbus
+    dest: 0x14
+    command: 0x1007
+    binary_sensors:
+      - id: bsh_wm_feat_waterplus
+        name: Extraspülen
+        icon: mdi:water-plus
+        lambda: return (x[0] >> 4) & 0x01;
+      - id: bsh_wm_speedperfect
+        name: SpeedPerfect
+        icon: mdi:clock-fast
+        lambda: return !((x[0] >> 6) & 0x01);
+      - id: bsh_wm_feat_stains
+        name: ECOPerfect
+        icon: mdi:liquid-spot
+        lambda: return (x[0] >> 5) & 0x01;
+      - id: bsh_wm_feat_prewash
+        name: Vorwäsche
+        icon: mdi:rotate-orbit
+        lambda: return (x[0] >> 7) & 0x01;
+      - id: bsh_wm_feat_anticrease
+        name: Knitterschutz
+        icon: mdi:iron
+        lambda: return (x[1] >> 7) & 0x01;
+  # x[0]: 1 = start/resume, 3 = delayed start, 6 = delay expired, 0 = pause
+  - platform: bshdbus
+    dest: 0x15
+    command: 0x1100
+    binary_sensors:
+      - id: bsh_wm_start_button
+        name: Startknopf
+        icon: mdi:button-pointer
+        lambda: return x[0] != 6;  # 6 is not a key press
+        on_press:
+          - delay: 1s
+          - lambda: id(bsh_wm_start_button).publish_state(false);
+      - id: bsh_wm_delay_active
+        name: Zeitvorwahl aktiv
+        icon: mdi:timer-sand
+        lambda: return x[0] == 3;
+  - platform: bshdbus
+    dest: 0x26
+    command: 0x1200
+    binary_sensors:
+      # set shortly after module 3, cleared while draining; may toggle during spin
+      - id: bsh_wm_water_detected
+        name: Wasser erkannt
+        device_class: moisture
+        entity_category: diagnostic
+        lambda: return x.size() > 2 && (x[2] & 0x80) != 0;
+      - id: bsh_wm_spin_flag
+        name: Schleuderphase
+        entity_category: diagnostic
+        disabled_by_default: true
+        lambda: return x.size() > 2 && (x[2] & 0x04) != 0;
+      # 180 s window after locking/unlocking, purpose unknown
+      - id: bsh_wm_x3_flag
+        name: Flag x3 (180 s)
+        entity_category: diagnostic
+        disabled_by_default: true
+        lambda: return x.size() > 3 && (x[3] & 0x01) != 0;
+      # helper: clears the delayed-start flag when the door unlocks
+      - id: bsh_wm_door_locked
+        internal: true
+        lambda: return x[0] == 1;
+        on_release:
+          - lambda: id(bsh_wm_delay_active).publish_state(false);
+  - platform: bshdbus
+    dest: 0x26
+    command: 0x1701
+    binary_sensors:
+      - id: bsh_wm_program_started
+        name: Waschprogramm gestartet
+        entity_category: diagnostic
+        icon: mdi:ray-start-arrow
+        lambda: return 1;
+        on_press:
+          - delay: 1s
+          - lambda: id(bsh_wm_program_started).publish_state(false);
+  # sent at the end of every program
+  - platform: bshdbus
+    dest: 0x14
+    command: 0x1008
+    binary_sensors:
+      - id: bsh_wm_kein_schleudern
+        name: Kein Schleudern
+        entity_category: diagnostic
+        lambda: |-
+          bool keinschleudern = (x[0] & 0x01);
+          if (keinschleudern == true) {
+            id(bsh_wm_rpm).publish_state(0);
+          }
+          return keinschleudern;
+
+sensor:
+  - platform: bshdbus
+    dest: 0x14
+    command: 0x1004
+    sensors:
+      - id: bsh_wm_temperature
+        name: Temperatur
+        device_class: temperature
+        unit_of_measurement: °C
+        state_class: measurement
+        accuracy_decimals: 0
+        lambda: return x[0];
+        filters:
+          - lambda: |-
+              switch ((int) x) {
+                case 0:
+                  return 0.0;
+                case 1:
+                  return 20.0;
+                case 2:
+                  return 30.0;
+                case 3:
+                  return 40.0;
+                case 4:
+                  return 60.0;
+                case 7:
+                  return 90.0;
+                default:
+                  return (x * 10);
+              }
+  - platform: bshdbus
+    dest: 0x14
+    command: 0x1006
+    sensors:
+      - id: bsh_wm_rpm
+        name: Umdrehungen
+        device_class: speed
+        unit_of_measurement: rpm
+        state_class: measurement
+        accuracy_decimals: 0
+        lambda: return x[0];
+        filters:
+          - multiply: 10
+  - platform: bshdbus
+    dest: 0x2a
+    command: 0x1600
+    sensors:
+      - id: bsh_wm_remain
+        name: Restzeit
+        device_class: duration
+        unit_of_measurement: min
+        state_class: measurement
+        accuracy_decimals: 0
+        lambda: return x[0];
+
+text_sensor:
+  - platform: bshdbus
+    dest: 0x14
+    command: 0x1005
+    text_sensors:
+      - id: bsh_wm_program
+        name: Waschprogramm
+        icon: mdi:numeric
+        lambda: return std::to_string(x[2]);
+        filters:
+          - map:
+              - 0 -> Aus
+              - 1 -> Baumwolle
+              - 2 -> Baumwolle + v
+              - 3 -> Pflegeleicht
+              - 4 -> Pflegeleicht + v
+              - 5 -> Schnell/Mix
+              - 6 -> Fein/Seide
+              - 7 -> Wolle
+              - 8 -> Spülen/Schleudern
+              - 9 -> Abpumpen
+              - 10 -> Schonschleudern
+              - 11 -> Super 15
+              - 12 -> Pflegeleicht Plus
+              - 13 -> Super Fein
+              - 14 -> Hemden/Business
+              - 15 -> Outdoor
+  - platform: bshdbus
+    dest: 0x15
+    command: 0x1100
+    text_sensors:
+      - id: bsh_wm_start_code
+        name: Startereignis
+        icon: mdi:play-pause
+        entity_category: diagnostic
+        lambda: return std::to_string(x[0]);
+        filters:
+          - map:
+              - 0 -> Pause
+              - 1 -> Start/Fortsetzen
+              - 3 -> Start mit Zeitvorwahl
+              - 6 -> Zeitvorwahl abgelaufen
+  - platform: bshdbus
+    dest: 0x26
+    command: 0x1020
+    text_sensors:
+      - id: bsh_wm_washmodule
+        name: Waschprogramm Modul
+        icon: mdi:map-marker-path
+        entity_category: diagnostic
+        lambda: return std::to_string(x[0]);
+        filters:
+          - map:
+              - 3 -> Waschmittel einspülen (3)
+              - 4 -> Wassereinlauf (4)
+              - 5 -> Hauptwäsche (5)
+              - 6 -> Abpumpen (6)
+              - 9 -> Abpumpen / Schleudern (9)
+              - 13 -> Spülen (13)
+              - 15 -> Abpumpen / Schleudern (15)
+              - 16 -> Spülen (16)
+              - 20 -> Abpumpen / Schleudern (20)
+              - 23 -> Spülen (23)
+              - 26 -> Endschleudern (26)
+              - 28 -> Auflockern (28)
+  - platform: bshdbus
+    dest: 0x26
+    command: 0x1200
+    text_sensors:
+      - id: bsh_wm_door
+        name: Tür
+        icon: mdi:door
+        lambda: return std::to_string(x[0]);
+        filters:
+          - map:
+              - 0 -> Zu und nicht verriegelt
+              - 1 -> Zu und verriegelt
+              - 2 -> Offen
+  - platform: bshdbus
+    dest: 0x26
+    command: 0x1101
+    text_sensors:
+      - id: bsh_wm_state
+        name: Status
+        icon: mdi:state-machine
+        lambda: return std::to_string(x[0]);
+        filters:
+          - map:
+              - 0 -> Angehalten/Bereit
+              - 1 -> Fertig
+              - 2 -> Läuft
+              - 3 -> Pause
