@@ -1,0 +1,253 @@
+# Siemens SN66P052EU dishwasher, passive D-Bus listener, ESP32-C6
+#
+# Based on bsh-dbus-wm14q441.yaml (C) 2025 fkzle, GPL-3.0, and dishwasher configs
+# from contrib/ (SX66T096EU, SN66P080EU, SX56P592EU, SBV43M10EU, SHXM78W56N)
+# https://github.com/hn/bsh-home-appliances, (C) 2024 Hajo Noerenberg
+#
+# Notes:
+#  - Panel connector, left to right: GND, DATA, VBUS (approx. 13 V).
+#  - Unknown values show up as decimal numbers in the text sensors.
+#
+# Required entries in secrets.yaml:
+#   wifi_ssid, wifi_password, fallback_ap_password (min. 8 characters),
+#   api_encryption_key (32 bytes, base64)
+
+esphome:
+  name: spulmaschine
+  friendly_name: Spülmaschine
+  min_version: 2026.11.0
+
+esp32:
+  board: esp32-c6-devkitc-1
+  framework:
+    type: esp-idf
+
+logger:
+  level: WARN
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+
+ota:
+  - platform: esphome
+    encryption:  # reuses the API key
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  # output_power: 10dB  # enable if Wi-Fi peaks cause supply drops on VBUS
+  ap:
+    password: !secret fallback_ap_password
+
+captive_portal:
+
+external_components:
+  - source: github://hn/bsh-home-appliances@master
+
+uart:
+  id: dbus_uart
+  rx_pin: GPIO18  # listen-only, no tx_pin
+  baud_rate: 9600
+
+bshdbus:
+  uart_id: dbus_uart
+
+binary_sensor:
+  # consumables (bit set = refill) and door (bit set = closed)
+  - platform: bshdbus
+    dest: 0x24
+    command: 0x2006
+    binary_sensors:
+      - id: bsh_dw_rinse_aid
+        name: Klarspüler
+        device_class: problem
+        icon: mdi:glass-cocktail
+        lambda: return (x[0] >> 1) & 0x01;
+      - id: bsh_dw_salt
+        name: Salz
+        device_class: problem
+        icon: mdi:shaker-outline
+        lambda: return (x[0] >> 0) & 0x01;
+      - id: bsh_dw_door
+        name: Tür
+        device_class: door
+        lambda: return !((x[0] >> 3) & 0x01);
+  # program options
+  - platform: bshdbus
+    dest: 0x17
+    command: 0x1000
+    binary_sensors:
+      - id: bsh_dw_option_glanztrocknen
+        name: Glanztrocknen
+        icon: mdi:shimmer
+        lambda: return ((x[0] >> 0) & 0x01);
+      - id: bsh_dw_option_variospeedplus
+        name: VarioSpeedPlus
+        icon: mdi:clock-fast
+        lambda: return ((x[1] >> 7) & 0x01);
+      - id: bsh_dw_option_intensivzone
+        name: IntensivZone
+        icon: mdi:pot
+        lambda: return ((x[1] >> 6) & 0x01);
+      - id: bsh_dw_option_hygieneplus
+        name: HygienePlus
+        icon: mdi:baby-bottle
+        lambda: return ((x[1] >> 3) & 0x01);
+  - platform: bshdbus
+    dest: 0x27
+    command: 0x2007
+    binary_sensors:
+      - id: bsh_dw_running
+        name: Läuft
+        device_class: running
+        lambda: return x[0] == 0x01;
+  - platform: bshdbus
+    dest: 0x25
+    command: 0x2012
+    binary_sensors:
+      - id: bsh_dw_powered
+        name: Eingeschaltet
+        device_class: power
+        lambda: return x[0] == 0x01;
+  # any bit set = error
+  - platform: bshdbus
+    dest: 0x26
+    command: 0x2002
+    binary_sensors:
+      - id: bsh_dw_error_present
+        name: Gerätefehler
+        device_class: problem
+        icon: mdi:alert-circle
+        lambda: return x.size() >= 4 && (x[0] | x[1] | x[2] | x[3]) != 0;
+  - platform: bshdbus
+    dest: 0x17
+    command: 0x1013
+    binary_sensors:
+      - id: bsh_dw_start_button
+        name: Startknopf
+        icon: mdi:button-pointer
+        lambda: return x[0] == 0x01;
+        filters:
+          - delayed_off: 500ms
+
+sensor:
+  # x[0] = program minutes without delay, x[3]:x[4] = total h:min incl. delay
+  - platform: bshdbus
+    dest: 0x25
+    command: 0x2008
+    sensors:
+      - id: bsh_dw_remain
+        name: Restzeit Programm
+        device_class: duration
+        state_class: measurement
+        unit_of_measurement: min
+        accuracy_decimals: 0
+        lambda: return x[0];
+      - id: bsh_dw_remain_total
+        name: Restzeit Gesamt
+        icon: mdi:timer-check-outline
+        device_class: duration
+        state_class: measurement
+        unit_of_measurement: min
+        accuracy_decimals: 0
+        lambda: 'return x.size() >= 5 ? (float) (x[3] * 60 + x[4]) : NAN;'
+  - platform: bshdbus
+    dest: 0x25
+    command: 0x2000
+    sensors:
+      - id: bsh_dw_progress
+        name: Programmfortschritt
+        icon: mdi:progress-clock
+        unit_of_measurement: "%"
+        state_class: measurement
+        accuracy_decimals: 0
+        lambda: 'return x[0] <= 100 ? (float) x[0] : NAN;'
+  # start delay: x[1] = hours, x[2] = minutes; 0 after timeout
+  - platform: bshdbus
+    dest: 0x17
+    command: 0x1012
+    sensors:
+      - id: bsh_dw_delay
+        name: Restzeit Startverzögerung
+        icon: mdi:timer-sand
+        device_class: duration
+        state_class: measurement
+        unit_of_measurement: min
+        accuracy_decimals: 0
+        lambda: 'return x.size() >= 3 ? (float) (x[1] * 60 + x[2]) : NAN;'
+        filters:
+          - timeout:
+              timeout: 150s
+              value: 0
+
+text_sensor:
+  - platform: bshdbus
+    dest: 0x27
+    command: 0x2007
+    text_sensors:
+      - id: bsh_dw_state
+        name: Betriebsstatus
+        icon: mdi:state-machine
+        lambda: return std::to_string(x[0]);
+        filters:
+          - map:
+              - 1 -> Läuft
+              - 2 -> Bereit
+              - 3 -> Fertig
+              - 4 -> Verzögerter Start
+              - 5 -> Startsperre
+              - 6 -> Zurückgesetzt
+              - 32 -> Diagnose
+  # lower nibble only, upper bits (mode) unknown
+  - platform: bshdbus
+    dest: 0x25
+    command: 0x2005
+    text_sensors:
+      - id: bsh_dw_phase
+        name: Programmphase
+        icon: mdi:dishwasher
+        lambda: return std::to_string(x[0] & 0x0F);
+        filters:
+          - map:
+              - 0 -> Start/Phasenwechsel
+              - 1 -> Vorspülen
+              - 2 -> Säubern
+              - 4 -> Spülen
+              - 8 -> Trocknen
+  - platform: bshdbus
+    dest: 0x17
+    command: 0x1011
+    text_sensors:
+      - id: bsh_dw_program
+        name: Programm
+        icon: mdi:dishwasher
+        lambda: return std::to_string(x[0]);
+        filters:
+          - map:
+              - 10 -> Intensiv 70°
+              - 13 -> Auto 45-65°
+              - 14 -> Eco 50°
+              - 15 -> Glas 40°
+              - 17 -> Schnell 45°
+              - 18 -> Vorspülen
+              - 20 -> Leise 50°
+              - 21 -> 1h 65°
+              - 33 -> Maschinenreinigung
+  # four error bytes as one decimal number
+  - platform: bshdbus
+    dest: 0x26
+    command: 0x2002
+    text_sensors:
+      - id: bsh_dw_error
+        name: Fehlercode
+        icon: mdi:alert-circle-outline
+        lambda: |-
+          if (x.size() < 4) return std::string();
+          return std::to_string(((uint32_t) x[0] << 24) | ((uint32_t) x[1] << 16) |
+                                ((uint32_t) x[2] << 8) | (uint32_t) x[3]);
+        filters:
+          - map:
+              - 0 -> Kein Fehler
+              - 512 -> E18
+              - 8192 -> E22
